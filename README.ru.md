@@ -1,0 +1,190 @@
+# rasuvaeff/outbox-pdo
+
+[![Stable Version](https://poser.pugx.org/rasuvaeff/outbox-pdo/v/stable)](https://packagist.org/packages/rasuvaeff/outbox-pdo)
+[![Total Downloads](https://poser.pugx.org/rasuvaeff/outbox-pdo/downloads)](https://packagist.org/packages/rasuvaeff/outbox-pdo)
+[![Build](https://github.com/rasuvaeff/outbox-pdo/actions/workflows/build.yml/badge.svg)](https://github.com/rasuvaeff/outbox-pdo/actions)
+[![Static analysis](https://github.com/rasuvaeff/outbox-pdo/actions/workflows/static-analysis.yml/badge.svg)](https://github.com/rasuvaeff/outbox-pdo/actions)
+[![Psalm Level](https://shepherd.dev/github/rasuvaeff/outbox-pdo/level.svg)](https://shepherd.dev/github/rasuvaeff/outbox-pdo)
+[![License](https://poser.pugx.org/rasuvaeff/outbox-pdo/license)](https://packagist.org/packages/rasuvaeff/outbox-pdo)
+
+[English version](README.md)
+
+Хранилище для [`rasuvaeff/outbox`](https://github.com/rasuvaeff/outbox) поверх
+обычного соединения `PDO`: SQLite, MySQL, MariaDB и PostgreSQL, без слоя
+абстракции базы данных и без фреймворка.
+
+> Пользуетесь AI-ассистентом? В [llms.txt](llms.txt) лежит компактный справочник по API.
+
+## Требования
+
+- PHP 8.3+
+- `ext-pdo` и драйвер вашей базы: `pdo_sqlite`, `pdo_mysql` или `pdo_pgsql`
+- `rasuvaeff/outbox` ^0.1
+- SQLite 3.24+, MySQL 8.0+, MariaDB 10.6+ или PostgreSQL 9.5+
+
+## Установка
+
+```bash
+composer require rasuvaeff/outbox-pdo
+```
+
+## Использование
+
+Передайте хранилищу то соединение, через которое приложение пишет свои
+данные. Сообщение, записанное внутри транзакции этого соединения,
+фиксируется или откатывается вместе с бизнес-данными. В этом весь смысл
+паттерна outbox, и со вторым соединением его не получить.
+
+```php
+use Rasuvaeff\Outbox\Outbox;
+use Rasuvaeff\OutboxPdo\OutboxSchema;
+use Rasuvaeff\OutboxPdo\PdoOutboxStorage;
+
+// соединение, которым приложение уже пользуется
+$pdo = new PDO('pgsql:host=db;dbname=shop', 'shop', $password);
+
+// один раз: создаёт таблицу и индексы
+OutboxSchema::create($pdo);
+
+$storage = new PdoOutboxStorage(pdo: $pdo, clock: $clock);
+$outbox = new Outbox($storage, $clock);
+
+$pdo->beginTransaction();
+$pdo->prepare('INSERT INTO orders (id, total) VALUES (?, ?)')->execute([$id, $total]);
+$outbox->record(type: 'order.placed', payload: $json, aggregateId: 'order:' . $id);
+$pdo->commit();
+```
+
+Воркер забирает и доставляет сообщения через `Processor` ядра:
+
+```php
+use Rasuvaeff\Outbox\Processor;
+use Rasuvaeff\Outbox\RetryPolicy;
+
+$processor = new Processor($storage, $publisher, new RetryPolicy(), $clock);
+$result = $processor->process();
+```
+
+### Конструктор
+
+| Аргумент | По умолчанию | Смысл |
+|---|---|---|
+| `pdo` | — | соединение приложения; обязателен режим `PDO::ERRMODE_EXCEPTION` (по умолчанию с PHP 8.0) |
+| `table` | `outbox` | имя таблицы, можно `schema.table`; проверяется как идентификатор |
+| `clock` | системные часы UTC | откуда `claimReady()` берёт время для отметки захвата |
+| `deletePublished` | `false` | удалять подтверждённую строку, а не оставлять её как `Published` |
+| `requireTransaction` | `false` | `save()` и `saveBatch()` бросают `OutboxWriteOutsideTransactionException`, если транзакция не открыта |
+| `skipLocked` | `false` | захват через `FOR UPDATE SKIP LOCKED`; на SQLite недоступен |
+
+`PdoOutboxStorage` реализует и `StorageInterface`, и
+`ManageableStorageInterface` ядра, поэтому закрывает и сторону оператора:
+статистику, повторную постановку, зависшие захваты и очистку.
+
+### Схема
+
+Пакет не запускает миграций. `OutboxSchema` отдаёт готовые команды, а
+выполняете вы их тем инструментом, которым уже пользуетесь:
+
+```php
+foreach (OutboxSchema::forDriver('mysql', 'outbox') as $statement) {
+    echo $statement, ";\n";
+}
+```
+
+| Метод | Возвращает |
+|---|---|
+| `OutboxSchema::forDriver(string $driver, string $table = 'outbox')` | команды для `sqlite`, `mysql` (MySQL и MariaDB) или `pgsql` |
+| `OutboxSchema::forConnection(PDO $pdo, string $table = 'outbox')` | команды для базы, к которой подключено соединение |
+| `OutboxSchema::create(PDO $pdo, string $table = 'outbox')` | ничего; выполняет команды, падает, если таблица уже есть |
+
+Таблица та же, что создают миграции `rasuvaeff/yii3-outbox-db`: совпадают
+все колонки и все индексы. Оба хранилища могут работать с одними строками, и
+переход с одного на другое не требует переноса данных.
+
+На MySQL и MariaDB колонка `payload` имеет тип `longtext`; на остальных базах
+`text` не ограничен.
+
+### Транзакции
+
+| Вызов | Транзакция |
+|---|---|
+| `save()` | своей нет: одна команда, в транзакции вызывающего, если она открыта |
+| `saveBatch()` | транзакция вызывающего, если она открыта, иначе своя: вставки до 500 строк, которые фиксируются все или ни одна |
+| `claimReady()` на MySQL, MariaDB, PostgreSQL | нет: три команды, кто получит строку, решает условие в `UPDATE` |
+| `claimReady()` с `skipLocked` | транзакция вызывающего, если она открыта, иначе своя (READ COMMITTED на MySQL и MariaDB) |
+| `claimReady()` на SQLite | транзакция вызывающего, если она открыта, иначе своя `BEGIN IMMEDIATE` |
+| все остальные вызовы | нет: одна команда с условием либо выборка и обновление с условием |
+
+Хранилище никогда не фиксирует и не откатывает транзакцию, которую открыло
+не оно.
+
+Открывайте транзакции через `PDO::beginTransaction()`. До PHP 8.4 PDO не
+видит на SQLite транзакцию, начатую командой `BEGIN`, и хранилище её тоже не
+видит.
+
+Запускайте воркер вне транзакции. Внутри неё захваченные строки не видны
+оператору до фиксации, а на MariaDB захват при уровне REPEATABLE READ по
+умолчанию может упасть с ошибкой 1020.
+
+### Параллельная работа
+
+Два воркера никогда не получают одно сообщение: в захватывающем `UPDATE`
+стоит `status = 'pending'`, и строка достаётся тому, кто обновил её первым.
+Если соперник забрал всех кандидатов, которых захват только что выбрал,
+выбор повторяется до пяти раз; пустой ответ означает, что готовых сообщений
+не было.
+
+`skipLocked: true` дополнительно не даёт воркерам выбирать одних и тех же
+кандидатов, что важно при многих воркерах и маленьких пачках.
+
+У SQLite одна блокировка записи на всю базу. Задайте соединению время
+ожидания (`PDO::ATTR_TIMEOUT`), чтобы пишущий процесс ждал другого, а не
+падал сразу.
+
+### Ошибки
+
+| Исключение | Когда |
+|---|---|
+| `InvalidArgumentException` | неверное имя таблицы, неподдерживаемый драйвер, соединение без исключений при ошибках, `skipLocked` на SQLite |
+| `Exception\OutboxWriteOutsideTransactionException` | включён `requireTransaction`, а сообщение записывается без открытой транзакции |
+| `Exception\InvalidOutboxRowException` | строка таблицы не описывает сообщение |
+| `PDOException` | всё, о чём сообщает база, включая повтор id в `saveBatch()` |
+
+## Безопасность
+
+- Каждое значение уходит в базу связанным параметром. Имя таблицы —
+  единственный идентификатор из конфигурации: оно проверяется по
+  `/^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?\z/` и берётся в кавычки.
+- Имя таблицы — это конфигурация, а не пользовательский ввод. Не собирайте
+  его из запроса.
+- Хранилище не меняет атрибуты соединения и не открывает своих соединений.
+- Содержимое сообщений хранится как есть. Шифруйте или вычищайте
+  чувствительные данные до `record()`.
+
+## Примеры
+
+Исполняемые скрипты лежат в [`examples/`](examples/).
+
+## Разработка
+
+```bash
+make build        # full gate: validate + normalize + require-checker + cs + psalm + test
+make cs-fix
+make psalm
+make test
+make mutation
+```
+
+`composer build` проверяет хранилище на SQLite в памяти. Набор Integration
+по умолчанию идёт на файле SQLite, а на живом сервере — когда
+`OUTBOX_TEST_DB` равно `mysql`, `mariadb` или `pgsql`:
+
+```bash
+docker run -d --name outbox-mysql -p 3306:3306 -e MYSQL_DATABASE=outbox -e MYSQL_ROOT_PASSWORD=outbox mysql:8.4
+docker run --rm --network host -v "$PWD":/app -w /app -e OUTBOX_TEST_DB=mysql \
+  <php image with pdo_mysql and pdo_pgsql> vendor/bin/testo --suite=Integration
+```
+
+## Лицензия
+
+BSD-3-Clause. См. [LICENSE.md](LICENSE.md).

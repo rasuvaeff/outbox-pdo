@@ -1,0 +1,88 @@
+# rasuvaeff/outbox-pdo
+
+PDO storage for `rasuvaeff/outbox`: SQLite, MySQL, MariaDB, PostgreSQL. No
+framework, no database abstraction layer.
+
+## Install
+
+```bash
+composer require rasuvaeff/outbox-pdo
+```
+
+## Rules
+
+- Namespace `Rasuvaeff\OutboxPdo`. Requires `ext-pdo`, `psr/clock`,
+  `rasuvaeff/outbox` ^0.1.
+- Pass the SAME `PDO` connection the application writes business rows
+  through, and call `Outbox::record()` inside its transaction. A second
+  connection breaks the outbox guarantee.
+- The connection must use `PDO::ERRMODE_EXCEPTION`; the constructor throws
+  `InvalidArgumentException` otherwise.
+- The storage never commits or rolls back a transaction it did not open and
+  never changes connection attributes.
+- The package runs no migrations: take the DDL from `OutboxSchema` and run it
+  with your own tool. The table equals the one of `rasuvaeff/yii3-outbox-db`.
+- `skipLocked: true` is not available on SQLite (constructor throws).
+- Run workers outside any transaction.
+- On SQLite set `PDO::ATTR_TIMEOUT` so writers wait for each other.
+- The table name is configuration, validated as `name` or `schema.name`;
+  never build it from user input.
+
+## API
+
+```php
+use Rasuvaeff\Outbox\Outbox;
+use Rasuvaeff\Outbox\Processor;
+use Rasuvaeff\Outbox\RetryPolicy;
+use Rasuvaeff\OutboxPdo\OutboxSchema;
+use Rasuvaeff\OutboxPdo\PdoOutboxStorage;
+
+OutboxSchema::create($pdo);                      // table + indexes, once
+OutboxSchema::forDriver('pgsql', 'app.outbox');  // list<string> of DDL: sqlite | mysql | pgsql
+OutboxSchema::forConnection($pdo);               // list<string> for the connection's database
+
+$storage = new PdoOutboxStorage(
+    pdo: $pdo,
+    table: 'outbox',            // or 'schema.table'
+    clock: $clock,              // ?Psr\Clock\ClockInterface, system UTC when null
+    deletePublished: false,     // delete acknowledged rows instead of keeping them as Published
+    requireTransaction: false,  // save()/saveBatch() throw OutboxWriteOutsideTransactionException outside a transaction
+    skipLocked: false,          // FOR UPDATE SKIP LOCKED in claimReady(); MySQL 8+, MariaDB 10.6+, PostgreSQL
+);
+
+$outbox = new Outbox($storage, $clock);
+
+$pdo->beginTransaction();
+$pdo->prepare('INSERT INTO orders (id) VALUES (?)')->execute([$id]);
+$outbox->record(type: 'order.placed', payload: $json, aggregateId: 'order:' . $id);
+$pdo->commit();
+
+$result = (new Processor($storage, $publisher, new RetryPolicy(), $clock))->process();
+```
+
+`PdoOutboxStorage` implements `Rasuvaeff\Outbox\StorageInterface` and
+`Rasuvaeff\Outbox\ManageableStorageInterface`: `save`, `saveBatch`,
+`claimReady`, `findPending`, `release`, `markPublished`, `markPublishedBatch`,
+`markFailed`, `getById`, `stats`, `findFailed`, `requeue`, `findStaleClaims`,
+`releaseStaleClaims`, `deleteByStatus`, `deleteByAggregate`.
+
+## Transactions
+
+- `save()`: one statement, no transaction of its own.
+- `saveBatch()`: inserts of up to 500 rows; in the caller's transaction, or in
+  its own so the batch is all-or-nothing.
+- `claimReady()`: no transaction on MySQL/MariaDB/PostgreSQL (guarded
+  `UPDATE` decides); its own transaction with `skipLocked` (READ COMMITTED on
+  MySQL/MariaDB) and on SQLite (`BEGIN IMMEDIATE`); always inside the caller's
+  when one is open. Repeats the candidate selection up to five times when a
+  rival took every candidate.
+
+## Exceptions
+
+- `InvalidArgumentException`: invalid table name, unsupported driver, wrong
+  error mode, `skipLocked` on SQLite.
+- `Rasuvaeff\OutboxPdo\Exception\OutboxWriteOutsideTransactionException`
+  (`LogicException`).
+- `Rasuvaeff\OutboxPdo\Exception\InvalidOutboxRowException`
+  (`InvalidArgumentException`): a corrupt row.
+- `PDOException`: database errors, including a duplicate id in `saveBatch()`.

@@ -1,0 +1,122 @@
+{
+    "name": "rasuvaeff/outbox-pdo",
+    "description": "PDO storage for rasuvaeff/outbox: SQLite, MySQL, MariaDB and PostgreSQL without a database abstraction layer",
+    "license": "BSD-3-Clause",
+    "type": "library",
+    "keywords": [
+        "outbox",
+        "pdo",
+        "transactional",
+        "mysql",
+        "mariadb",
+        "postgresql",
+        "sqlite",
+        "storage"
+    ],
+    "authors": [
+        {
+            "name": "Victor Razuvaev",
+            "email": "rasuvaeff@gmail.com"
+        }
+    ],
+    "homepage": "https://github.com/rasuvaeff/outbox-pdo",
+    "support": {
+        "issues": "https://github.com/rasuvaeff/outbox-pdo/issues",
+        "source": "https://github.com/rasuvaeff/outbox-pdo"
+    },
+    "require": {
+        "php": "8.3 - 8.6",
+        "ext-pdo": "*",
+        "psr/clock": "^1.0",
+        "rasuvaeff/outbox": "^0.1"
+    },
+    "require-dev": {
+        "ext-pdo_sqlite": "*",
+        "ergebnis/composer-normalize": "^2.51",
+        "friendsofphp/php-cs-fixer": "^3.95",
+        "infection/infection": "^0.35",
+        "maglnet/composer-require-checker": "^4.17",
+        "rasuvaeff/outbox-testing": "^0.1",
+        "rasuvaeff/property-testing-testo": "^1.0",
+        "rasuvaeff/rector-named-literals": "^1.0",
+        "rector/rector": "^2.9.2",
+        "roave/backward-compatibility-check": "^8.0",
+        "testo/bridge-infection": "^0.1.6",
+        "testo/testo": "^0.10.25",
+        "vimeo/psalm": "^7.0"
+    },
+    "suggest": {
+        "ext-pdo_mysql": "For MySQL and MariaDB",
+        "ext-pdo_pgsql": "For PostgreSQL",
+        "ext-pdo_sqlite": "For SQLite"
+    },
+    "autoload": {
+        "psr-4": {
+            "Rasuvaeff\\OutboxPdo\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Rasuvaeff\\OutboxPdo\\Benchmarks\\": "benchmarks/",
+            "Rasuvaeff\\OutboxPdo\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "allow-plugins": {
+            "ergebnis/composer-normalize": true,
+            "infection/extension-installer": true
+        },
+        "platform": {
+            "ext-bcmath": "1.0.0",
+            "ext-intl": "1.0.0"
+        },
+        "policy": {
+            "advisories": {
+                "ignore-id": [
+                    "PKSA-m8t6-hj2n-hhkz",
+                    "PKSA-kg1r-7jcr-ypvg"
+                ]
+            }
+        },
+        "sort-packages": true
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-master": "0.1.x-dev"
+        },
+        "skills": {
+            "source": "resources/skills"
+        }
+    },
+    "scripts": {
+        "bc-check": "roave-backward-compatibility-check",
+        "bench": "testo --suite=Benchmarks -vv",
+        "build": [
+            "@composer validate --strict",
+            "@composer normalize --dry-run",
+            "@require-checker",
+            "@cs",
+            "@psalm",
+            "@test"
+        ],
+        "cs": "php-cs-fixer fix --dry-run --diff --config=.php-cs-fixer.php",
+        "cs:fix": "php-cs-fixer fix --diff --config=.php-cs-fixer.php",
+        "mutation": [
+            "Composer\\Config::disableProcessTimeout",
+            "infection --threads=max --with-uncovered"
+        ],
+        "psalm": "psalm --no-cache",
+        "rector": "rector process --dry-run",
+        "rector:fix": "rector process",
+        "release-check": [
+            "@build",
+            "@rector",
+            "@bc-check"
+        ],
+        "require-checker": "composer-require-checker check composer.json",
+        "test": "testo --suite=Unit",
+        "test:coverage": "testo --suite=Unit --coverage --coverage-clover=build/coverage.xml",
+        "test:coverage:ci": "testo --suite=Unit --coverage-clover=build/coverage.xml",
+        "test:integration": "testo --suite=Integration"
+    }
+}
