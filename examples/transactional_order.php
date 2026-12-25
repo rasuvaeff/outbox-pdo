@@ -36,7 +36,7 @@ $clock = new class implements ClockInterface {
 
 // requireTransaction: a record() outside a transaction throws instead of
 // silently losing the guarantee
-$storage = new PdoOutboxStorage(pdo: $pdo, clock: $clock, requireTransaction: true);
+$storage = new PdoOutboxStorage(pdo: $pdo, requireTransaction: true);
 $outbox = new Outbox($storage, $clock);
 
 $placeOrder = static function (int $id, int $total, bool $fail) use ($pdo, $outbox): void {

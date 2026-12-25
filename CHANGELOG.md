@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 — 2026-12-25
+
+- **Breaking: needs `rasuvaeff/outbox` ^1.0.** `claimReady()` takes the moment of the call and a map of thresholds per attempt count, and builds its readiness condition from the map.
+- **Breaking: the constructor has no `clock` argument.** A claim is stamped with the moment passed to `claimReady()`, so the thresholds and the age of a claim are measured by one clock. Remove `clock:` from the call; `psr/clock` is no longer required.
+- `saveBatch()` refuses a repeated id with the core's `DuplicateMessageException` instead of the driver's `PDOException`, and records nothing of the batch. Inside the caller's transaction the batch runs under a savepoint: a collision takes back the rows already inserted and leaves the transaction usable, on PostgreSQL as well. An id that occurs twice in the list is refused before any statement is sent.
+
 ## 0.1.1 — 2026-12-25
 
 - On MySQL and MariaDB `id`, `type` and `aggregate_id` are `varbinary` in the schema `OutboxSchema` gives, so they are compared byte for byte. As `varchar` under the default collation they ignored case and accents: message `mail:7` replaced `Mail:7`, a claim filtered by one type handed out another, and `deleteByAggregate()` deleted the messages of another aggregate (#2). A table created by 0.1.0 needs `ALTER TABLE outbox MODIFY id varbinary(255) NOT NULL, MODIFY type varbinary(255) NOT NULL, MODIFY aggregate_id varbinary(255)`. PostgreSQL and SQLite were not affected.

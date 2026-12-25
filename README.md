@@ -46,7 +46,7 @@ $pdo = new PDO('pgsql:host=db;dbname=shop', 'shop', $password);
 // once: creates the table and its indexes
 OutboxSchema::create($pdo);
 
-$storage = new PdoOutboxStorage(pdo: $pdo, clock: $clock);
+$storage = new PdoOutboxStorage(pdo: $pdo);
 $outbox = new Outbox($storage, $clock);
 
 $pdo->beginTransaction();
@@ -71,7 +71,6 @@ $result = $processor->process();
 |---|---|---|
 | `pdo` | — | the application's connection; must use `PDO::ERRMODE_EXCEPTION` (the default since PHP 8.0) |
 | `table` | `outbox` | table name, optionally `schema.table`; validated as an identifier |
-| `clock` | system UTC clock | where `claimReady()` takes the time it stamps a claim with |
 | `deletePublished` | `false` | delete an acknowledged row instead of keeping it as `Published` |
 | `requireTransaction` | `false` | `save()` and `saveBatch()` throw `OutboxWriteOutsideTransactionException` when no transaction is open |
 | `skipLocked` | `false` | claim with `FOR UPDATE SKIP LOCKED`; not available on SQLite |
@@ -123,7 +122,7 @@ ALTER TABLE outbox
 | Call | Transaction |
 |---|---|
 | `save()` | none of its own: one statement, in the caller's transaction when one is open |
-| `saveBatch()` | the caller's when one is open, otherwise its own: inserts of up to 500 rows that all commit or none |
+| `saveBatch()` | its own when none is open; inside the caller's, a savepoint. Either way the inserts of up to 500 rows all stay or none does: a repeated id takes the whole batch back and leaves the caller's transaction usable, on PostgreSQL too |
 | `claimReady()` on MySQL, MariaDB, PostgreSQL | none: three statements, the guard in the `UPDATE` decides who gets a row |
 | `claimReady()` with `skipLocked` | the caller's when one is open, otherwise its own (READ COMMITTED on MySQL and MariaDB) |
 | `claimReady()` on SQLite | the caller's when one is open, otherwise its own `BEGIN IMMEDIATE` |
@@ -174,7 +173,8 @@ failing at once.
 | `InvalidArgumentException` | invalid table name, unsupported driver, a connection that does not throw on errors, `skipLocked` on SQLite |
 | `Exception\OutboxWriteOutsideTransactionException` | `requireTransaction` is on and a message is recorded with no transaction open |
 | `Exception\InvalidOutboxRowException` | a row of the table does not describe a message |
-| `PDOException` | everything the database reports, including a duplicate id in `saveBatch()` |
+| `Rasuvaeff\Outbox\DuplicateMessageException` | `saveBatch()` met an id that is already stored, or twice in the list; nothing of the batch is recorded. An id repeated in the list is refused before any statement and named in `$messageId`; for a stored one the database does not say which row collided |
+| `PDOException` | everything else the database reports |
 
 ## Security
 

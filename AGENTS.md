@@ -117,7 +117,19 @@ make release-check
   changes `status`. An application that sets `PDO::MYSQL_ATTR_FOUND_ROWS`
   changes nothing here for the same reason.
 - **`saveBatch()` inserts 500 rows a statement** (eleven parameters a row;
-  SQLite accepts 32,766, PostgreSQL 65,535) inside one transaction.
+  SQLite accepts 32,766, PostgreSQL 65,535) and is all-or-nothing: its own
+  transaction, or the savepoint `outbox_batch` inside the caller's. The
+  savepoint is what takes the earlier inserts back when a later one collides,
+  and what keeps a PostgreSQL transaction usable after the failed statement.
+  A collision becomes the core's `DuplicateMessageException`
+  (`Dialect::isDuplicateKey()`); an id twice in the list is refused in PHP
+  before any statement, so it can be named.
+- **The storage has no clock** (outbox 1.0). `claimReady()` stamps the claim
+  with the `$now` it is given and builds the readiness condition from the map
+  of thresholds: `thresholdCondition()` emits one `attempts`-range per key —
+  the first without a lower bound, the last without an upper one — and `1 = 1`
+  for an empty map. Do not read only the first entry: with the core's
+  `RetryPolicy` that passes today and breaks with a growing delay.
 - **`save()` on MySQL is `INSERT … ON DUPLICATE KEY UPDATE col = VALUES(col)`.**
   MariaDB has no row-alias form. Do not turn it into `INSERT … SELECT`:
   MariaDB then stores a `TEXT` value's length modulo 65,536 without an error.

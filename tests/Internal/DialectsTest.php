@@ -11,6 +11,7 @@ use Rasuvaeff\OutboxPdo\Internal\SqliteDialect;
 use Rasuvaeff\OutboxPdo\Internal\TableName;
 use Testo\Assert;
 use Testo\Codecov\Covers;
+use Testo\Data\DataProvider;
 use Testo\Expect;
 use Testo\Test;
 
@@ -45,6 +46,41 @@ final class DialectsTest
         Expect::exception(\InvalidArgumentException::class)->withMessage('Unsupported PDO driver "int"');
 
         Dialects::forDriver(42);
+    }
+
+    /**
+     * Only "a row with this primary key is already there" is a duplicate. Each
+     * driver says it its own way, and each has neighbours that must not pass.
+     *
+     * @param array<int, int|string> $errorInfo
+     */
+    #[DataProvider('failureProvider')]
+    public function tellsADuplicateKeyFromEveryOtherFailure(string $driver, array $errorInfo, string $message, bool $duplicate): void
+    {
+        $failure = new \PDOException($message);
+        $failure->errorInfo = $errorInfo;
+
+        Assert::same(Dialects::forDriver($driver)->isDuplicateKey($failure), $duplicate);
+    }
+
+    public static function failureProvider(): iterable
+    {
+        yield 'sqlite: the primary key' => ['sqlite', ['23000', 19, 'UNIQUE constraint failed: outbox.id'], 'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: outbox.id', true];
+        yield 'sqlite: NOT NULL is a constraint too' => ['sqlite', ['23000', 19, 'NOT NULL constraint failed: outbox.type'], 'SQLSTATE[23000]: Integrity constraint violation: 19 NOT NULL constraint failed: outbox.type', false];
+        yield 'sqlite: the words under another code' => ['sqlite', ['HY000', 1, 'UNIQUE constraint failed'], 'UNIQUE constraint failed', false];
+        yield 'sqlite: the code next to it' => ['sqlite', ['23000', 18, ''], 'UNIQUE constraint failed', false];
+        yield 'sqlite: the code after it' => ['sqlite', ['23000', 20, ''], 'UNIQUE constraint failed', false];
+        yield 'sqlite: no details' => ['sqlite', [], 'UNIQUE constraint failed', false];
+        yield 'mysql: duplicate entry' => ['mysql', ['23000', 1062, "Duplicate entry 'a' for key 'PRIMARY'"], '', true];
+        yield 'mysql: the number as a string' => ['mysql', ['23000', '1062', ''], '', false];
+        yield 'mysql: the error before it' => ['mysql', ['23000', 1061, ''], '', false];
+        yield 'mysql: the error after it' => ['mysql', ['23000', 1063, ''], '', false];
+        yield 'mysql: a foreign key violation' => ['mysql', ['23000', 1452, ''], '', false];
+        yield 'mysql: no details' => ['mysql', [], '', false];
+        yield 'pgsql: unique violation' => ['pgsql', ['23505', 7, 'ERROR:  duplicate key value violates unique constraint'], '', true];
+        yield 'pgsql: not-null violation' => ['pgsql', ['23502', 7, ''], '', false];
+        yield 'pgsql: the state as a number' => ['pgsql', [23505, 7, ''], '', false];
+        yield 'pgsql: no details' => ['pgsql', [], '', false];
     }
 
     public function sqliteSpeaksSqlite(): void

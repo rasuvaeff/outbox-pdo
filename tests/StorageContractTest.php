@@ -31,7 +31,7 @@ final class StorageContractTest
             $pdo = new \PDO('sqlite::memory:');
             OutboxSchema::create($pdo);
 
-            return new PdoOutboxStorage(pdo: $pdo, clock: $clock, deletePublished: $deletePublished);
+            return new PdoOutboxStorage(pdo: $pdo, deletePublished: $deletePublished);
         });
     }
 

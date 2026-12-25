@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Rasuvaeff\OutboxPdo\Tests\Integration;
 
 use Psr\Clock\ClockInterface;
+use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\OutboxPdo\PdoOutboxStorage;
@@ -38,7 +39,6 @@ final class DatabaseIntegrationTest
     {
         $scenario->run(static fn(ClockInterface $clock): PdoOutboxStorage => new PdoOutboxStorage(
             pdo: TestDatabase::fresh(),
-            clock: $clock,
             deletePublished: $deletePublished,
             skipLocked: $skipLocked,
         ));
@@ -93,7 +93,47 @@ final class DatabaseIntegrationTest
         Assert::same($storage->stats()->pending, 2);
     }
 
-    public function aBatchThatFailsHalfwayLeavesNothingBehind(): void
+    /**
+     * The collision is in the third INSERT of the batch; the first two have
+     * already been written. Nothing of the batch stays, and the caller gets
+     * the core's exception on every database.
+     */
+    public function aBatchThatCollidesHalfwayLeavesNothingBehind(): void
+    {
+        $pdo = TestDatabase::fresh();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $storage->save($this->message('b-1100'));
+        $messages = [];
+
+        for ($i = 0; $i < 1200; ++$i) {
+            $messages[] = $this->message('b-' . $i);
+        }
+
+        $thrown = null;
+
+        try {
+            $storage->saveBatch($messages);
+        } catch (DuplicateMessageException $e) {
+            $thrown = $e;
+        }
+
+        Assert::instanceOf($thrown?->getPrevious(), \PDOException::class);
+        Assert::false($pdo->inTransaction());
+        Assert::same($storage->stats()->pending, 1);
+
+        $pdo->exec('DELETE FROM outbox');
+        $storage->saveBatch($messages);
+
+        Assert::same($storage->stats()->pending, 1200);
+    }
+
+    /**
+     * The same collision inside the caller's transaction. The batch is undone
+     * through a savepoint: what the caller wrote before it stays, and the
+     * transaction goes on — on PostgreSQL, where a failed statement would
+     * otherwise abort it, as well.
+     */
+    public function aBatchThatCollidesInsideATransactionLeavesTheTransactionUsable(): void
     {
         $pdo = TestDatabase::fresh();
         $storage = new PdoOutboxStorage(pdo: $pdo);
@@ -103,22 +143,23 @@ final class DatabaseIntegrationTest
             $messages[] = $this->message('b-' . $i);
         }
 
-        // a duplicate id in the third INSERT: the first two are already written
-        $messages[] = $this->message('b-1100');
+        $pdo->beginTransaction();
+        $storage->save($this->message('b-1100'));
+        $thrown = null;
 
         try {
             $storage->saveBatch($messages);
-            Assert::fail('A duplicate id must be the database\'s error');
-        } catch (\PDOException) {
-            Assert::false($pdo->inTransaction());
+        } catch (DuplicateMessageException $e) {
+            $thrown = $e;
         }
 
-        Assert::same($storage->stats()->pending, 0);
+        Assert::notNull($thrown);
+        Assert::true($pdo->inTransaction());
+        Assert::same($storage->stats()->pending, 1);
+        $storage->save($this->message('after'));
+        $pdo->commit();
 
-        array_pop($messages);
-        $storage->saveBatch($messages);
-
-        Assert::same($storage->stats()->pending, 1200);
+        Assert::same($storage->stats()->pending, 2);
     }
 
     public function aClaimInsideTheCallersTransactionIsTheCallersToCommit(): void
@@ -128,7 +169,7 @@ final class DatabaseIntegrationTest
         $storage->save($this->message('m-1'));
 
         $pdo->beginTransaction();
-        $claimed = $storage->claimReady($this->now(), 3);
+        $claimed = $storage->claimReady($this->now(), [1 => $this->now()], 3);
         Assert::true($pdo->inTransaction());
         $pdo->rollBack();
 
@@ -155,7 +196,7 @@ final class DatabaseIntegrationTest
         $holder->query("SELECT id FROM outbox WHERE id = 'm-3' FOR UPDATE")->fetchAll();
 
         $started = microtime(as_float: true);
-        $claimed = $storage->claimReady($this->now(), 3);
+        $claimed = $storage->claimReady($this->now(), [1 => $this->now()], 3);
         $holder->rollBack();
 
         $ids = array_map(static fn(OutboxMessage $message): string => $message->getId(), $claimed);

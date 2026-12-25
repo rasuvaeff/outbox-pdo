@@ -11,6 +11,8 @@ namespace Rasuvaeff\OutboxPdo\Internal;
  */
 final readonly class MysqlDialect implements Dialect
 {
+    private const int DUPLICATE_ENTRY = 1062;
+
     #[\Override]
     public function quote(string $identifier): string
     {
@@ -73,6 +75,12 @@ final readonly class MysqlDialect implements Dialect
      * another. No binary collation carries the same name on both servers, so
      * the columns are bytes.
      */
+    #[\Override]
+    public function isDuplicateKey(\PDOException $failure): bool
+    {
+        return ($failure->errorInfo[1] ?? null) === self::DUPLICATE_ENTRY;
+    }
+
     #[\Override]
     public function schema(TableName $table): array
     {

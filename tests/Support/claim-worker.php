@@ -26,7 +26,7 @@ time_sleep_until((float) $startAt);
 
 $threshold = new DateTimeImmutable('now', new DateTimeZone('UTC'));
 
-while (($messages = $storage->claimReady($threshold, 3, [], (int) $limit)) !== []) {
+while (($messages = $storage->claimReady($threshold, [1 => $threshold], 3, [], (int) $limit)) !== []) {
     foreach ($messages as $message) {
         echo $message->getId(), "\n";
     }

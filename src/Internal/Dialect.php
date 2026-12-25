@@ -44,6 +44,12 @@ interface Dialect
     public function writeLockBegin(): ?string;
 
     /**
+     * Whether the failure says "a row with this primary key is already there"
+     * and nothing else.
+     */
+    public function isDuplicateKey(\PDOException $failure): bool;
+
+    /**
      * @return non-empty-list<non-empty-string> the statements that create the table and its indexes
      */
     public function schema(TableName $table): array;

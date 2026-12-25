@@ -11,8 +11,8 @@ composer require rasuvaeff/outbox-pdo
 
 ## Rules
 
-- Namespace `Rasuvaeff\OutboxPdo`. Requires `ext-pdo`, `psr/clock`,
-  `rasuvaeff/outbox` ^0.1.
+- Namespace `Rasuvaeff\OutboxPdo`. Requires `ext-pdo`,
+  `rasuvaeff/outbox` ^1.0.
 - Pass the SAME `PDO` connection the application writes business rows
   through, and call `Outbox::record()` inside its transaction. A second
   connection breaks the outbox guarantee.
@@ -51,7 +51,6 @@ OutboxSchema::forConnection($pdo);               // list<string> for the connect
 $storage = new PdoOutboxStorage(
     pdo: $pdo,
     table: 'outbox',            // or 'schema.table'
-    clock: $clock,              // ?Psr\Clock\ClockInterface, system UTC when null
     deletePublished: false,     // delete acknowledged rows instead of keeping them as Published
     requireTransaction: false,  // save()/saveBatch() throw OutboxWriteOutsideTransactionException outside a transaction
     skipLocked: false,          // FOR UPDATE SKIP LOCKED in claimReady(); MySQL 8+, MariaDB 10.6+, PostgreSQL
@@ -76,8 +75,13 @@ $result = (new Processor($storage, $publisher, new RetryPolicy(), $clock))->proc
 ## Transactions
 
 - `save()`: one statement, no transaction of its own.
-- `saveBatch()`: inserts of up to 500 rows; in the caller's transaction, or in
-  its own so the batch is all-or-nothing.
+- `saveBatch()`: inserts of up to 500 rows, all-or-nothing: its own transaction,
+  or a savepoint inside the caller's. A repeated id throws
+  `Rasuvaeff\Outbox\DuplicateMessageException` and leaves the caller's
+  transaction usable.
+- The storage has no clock: `claimReady($now, $readyThresholds, …)` stamps the
+  claim with `$now` and builds the readiness condition from the map (one
+  comparison per key).
 - `claimReady()`: no transaction on MySQL/MariaDB/PostgreSQL (guarded
   `UPDATE` decides); its own transaction with `skipLocked` (READ COMMITTED on
   MySQL/MariaDB) and on SQLite (`BEGIN IMMEDIATE`); always inside the caller's
@@ -92,4 +96,5 @@ $result = (new Processor($storage, $publisher, new RetryPolicy(), $clock))->proc
   (`LogicException`).
 - `Rasuvaeff\OutboxPdo\Exception\InvalidOutboxRowException`
   (`InvalidArgumentException`): a corrupt row.
-- `PDOException`: database errors, including a duplicate id in `saveBatch()`.
+- `Rasuvaeff\Outbox\DuplicateMessageException`: a repeated id in `saveBatch()`.
+- `PDOException`: every other database error.
