@@ -69,11 +69,19 @@ make release-check
 
 ## Invariants & gotchas
 
-- **The table equals the one of `rasuvaeff/yii3-outbox-db`.** Same columns,
-  types, defaults and indexes on all four databases, so both storages work on
-  the same rows. A schema change here is a schema change there: change both
-  or neither, and compare `information_schema` of the two tables on MySQL,
+- **The table works for `rasuvaeff/yii3-outbox-db` and the other way round.**
+  Same columns, defaults and indexes on all four databases; on MySQL and
+  MariaDB three types differ (next item). A schema change here is a change
+  for both packages: run each storage against the other's table on MySQL,
   MariaDB and PostgreSQL before releasing.
+- **`id`, `type` and `aggregate_id` are bytes on MySQL and MariaDB**
+  (`varbinary`). A `varchar` compares by the table's collation, and the
+  defaults of both servers ignore case and accents: `mail:7` replaced
+  `Mail:7`, the type filter handed out other types, `deleteByAggregate()`
+  deleted other aggregates (0.1.0, #2). No binary collation has the same name
+  on both servers, hence the type. Do not "align" the types with
+  `yii3-outbox-db`; the three "differ only in case" scenarios of
+  `outbox-testing` fail on its `varchar` columns.
 - **Database differences live in `Internal\*Dialect`, not in the storage.**
   `PdoOutboxStorage` holds no `if ($driver === …)`. A new difference is a new
   `Dialect` method with three implementations and a line in `DialectsTest`.

@@ -149,7 +149,10 @@ final class DatabaseIntegrationTest
         $storage->saveBatch([$this->message('m-1'), $this->message('m-2'), $this->message('m-3'), $this->message('m-4')]);
 
         $holder->beginTransaction();
-        $holder->query("SELECT id FROM outbox WHERE id IN ('m-1', 'm-3') FOR UPDATE")->fetchAll();
+        // one row a statement: on a table this small MySQL answers `IN (...)`
+        // with a scan of the whole key and locks every row it reads
+        $holder->query("SELECT id FROM outbox WHERE id = 'm-1' FOR UPDATE")->fetchAll();
+        $holder->query("SELECT id FROM outbox WHERE id = 'm-3' FOR UPDATE")->fetchAll();
 
         $started = microtime(as_float: true);
         $claimed = $storage->claimReady($this->now(), 3);

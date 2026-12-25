@@ -21,7 +21,13 @@ composer require rasuvaeff/outbox-pdo
 - The storage never commits or rolls back a transaction it did not open and
   never changes connection attributes.
 - The package runs no migrations: take the DDL from `OutboxSchema` and run it
-  with your own tool. The table equals the one of `rasuvaeff/yii3-outbox-db`.
+  with your own tool. The table is compatible with `rasuvaeff/yii3-outbox-db`
+  in both directions.
+- On MySQL/MariaDB `id`, `type` and `aggregate_id` are `varbinary`, compared
+  byte for byte. A table from 0.1.0 or from `yii3-outbox-db` has `varchar`
+  columns that ignore case: `ALTER TABLE outbox MODIFY id varbinary(255) NOT
+  NULL, MODIFY type varbinary(255) NOT NULL, MODIFY aggregate_id
+  varbinary(255)`.
 - `skipLocked: true` is not available on SQLite (constructor throws).
 - Run workers outside any transaction.
 - On SQLite set `PDO::ATTR_TIMEOUT` so writers wait for each other.

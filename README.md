@@ -97,11 +97,26 @@ foreach (OutboxSchema::forDriver('mysql', 'outbox') as $statement) {
 | `OutboxSchema::forConnection(PDO $pdo, string $table = 'outbox')` | the statements for the database behind the connection |
 | `OutboxSchema::create(PDO $pdo, string $table = 'outbox')` | nothing; runs the statements, fails if the table exists |
 
-The table is the same one `rasuvaeff/yii3-outbox-db` creates with its
-migrations, column for column and index for index. Both storages can work on
-the same rows, and moving from one to the other needs no data migration.
+The table has the columns and indexes of the one `rasuvaeff/yii3-outbox-db`
+creates with its migrations. Both storages can work on the same rows, and
+moving from one to the other needs no data migration.
 
 On MySQL and MariaDB `payload` is `longtext`; elsewhere `text` is unbounded.
+
+One thing differs, on MySQL and MariaDB only: `id`, `type` and `aggregate_id`
+are `varbinary` here and `varchar` there. Under the default collation of both
+servers a `varchar` ignores case and accents, so message `mail:7` replaces
+`Mail:7`, a claim filtered by `order.created` hands out `Order.Created`, and
+`deleteByAggregate(['user:1'])` deletes the messages of `User:1`. If your
+table was created by that package or by version 0.1.0 of this one, make the
+three columns binary:
+
+```sql
+ALTER TABLE outbox
+    MODIFY id varbinary(255) NOT NULL,
+    MODIFY type varbinary(255) NOT NULL,
+    MODIFY aggregate_id varbinary(255);
+```
 
 ### Transactions
 
@@ -156,6 +171,8 @@ failing at once.
   request.
 - The storage does not change attributes of the connection and opens no
   connection of its own.
+- Ids, types and aggregate ids are compared byte for byte on every supported
+  database created with `OutboxSchema`.
 - Payloads are stored as given. Encrypt or redact sensitive data before
   `record()`.
 
