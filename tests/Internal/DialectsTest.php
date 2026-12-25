@@ -116,7 +116,7 @@ final class DialectsTest
             . ' "claimed_at" varchar(30), "priority" smallint NOT NULL DEFAULT 0 )');
     }
 
-    public function mysqlSchemaWidensThePayload(): void
+    public function mysqlSchemaWidensThePayloadAndComparesKeysByteForByte(): void
     {
         $dialect = new MysqlDialect();
 
@@ -131,9 +131,9 @@ final class DialectsTest
             'CREATE INDEX `idx_outbox_priority` ON `outbox` (`status`, `priority` DESC, `created_at`)',
         ]);
         Assert::same($this->squash($dialect->schema(new TableName('app.jobs'))[0]), 'CREATE TABLE `app`.`jobs` ('
-            . ' `id` varchar(255) NOT NULL PRIMARY KEY, `type` varchar(255) NOT NULL, `payload` longtext NOT NULL,'
+            . ' `id` varbinary(255) NOT NULL PRIMARY KEY, `type` varbinary(255) NOT NULL, `payload` longtext NOT NULL,'
             . ' `status` varchar(16) NOT NULL, `created_at` varchar(30) NOT NULL, `attempts` int NOT NULL DEFAULT 0,'
-            . ' `last_attempt_at` varchar(30), `aggregate_id` varchar(255), `claimed_by` varchar(64),'
+            . ' `last_attempt_at` varchar(30), `aggregate_id` varbinary(255), `claimed_by` varchar(64),'
             . ' `claimed_at` varchar(30), `priority` smallint NOT NULL DEFAULT 0 )');
     }
 

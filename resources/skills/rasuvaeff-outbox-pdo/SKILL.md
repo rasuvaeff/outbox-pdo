@@ -39,8 +39,10 @@ own `\PDO` connection. Namespace `Rasuvaeff\OutboxPdo\`.
    from a request.
 
 6. **Do not hand-edit the schema.** Take the statements from `OutboxSchema`.
-   The table matches `rasuvaeff/yii3-outbox-db`; a renamed column or a
-   narrower `payload` breaks one of the two.
+   The table also serves `rasuvaeff/yii3-outbox-db`; a renamed column or a
+   narrower `payload` breaks one of the two. On MySQL and MariaDB `id`,
+   `type` and `aggregate_id` must stay `varbinary`: as `varchar` they ignore
+   case, and `mail:7` silently replaces `Mail:7`.
 
 ## Wiring
 

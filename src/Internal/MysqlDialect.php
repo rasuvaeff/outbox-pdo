@@ -65,6 +65,13 @@ final readonly class MysqlDialect implements Dialect
 
     /**
      * `payload` is `longtext`: `text` holds 65,535 bytes here.
+     *
+     * `id`, `type` and `aggregate_id` are `varbinary`. A `varchar` compares by
+     * the collation of the table, and the defaults of both servers ignore
+     * case and accents: `mail:7` would replace `Mail:7`, a claim filtered by
+     * one type would hand out another, and erasing one aggregate would erase
+     * another. No binary collation carries the same name on both servers, so
+     * the columns are bytes.
      */
     #[\Override]
     public function schema(TableName $table): array
@@ -75,14 +82,14 @@ final readonly class MysqlDialect implements Dialect
         return [
             <<<SQL
                 CREATE TABLE {$name} (
-                    `id` varchar(255) NOT NULL PRIMARY KEY,
-                    `type` varchar(255) NOT NULL,
+                    `id` varbinary(255) NOT NULL PRIMARY KEY,
+                    `type` varbinary(255) NOT NULL,
                     `payload` longtext NOT NULL,
                     `status` varchar(16) NOT NULL,
                     `created_at` varchar(30) NOT NULL,
                     `attempts` int NOT NULL DEFAULT 0,
                     `last_attempt_at` varchar(30),
-                    `aggregate_id` varchar(255),
+                    `aggregate_id` varbinary(255),
                     `claimed_by` varchar(64),
                     `claimed_at` varchar(30),
                     `priority` smallint NOT NULL DEFAULT 0

@@ -12,8 +12,11 @@ use Rasuvaeff\OutboxPdo\Internal\TableName;
  * whatever tool the application already uses. The package runs no migrations
  * of its own.
  *
- * The table is the one `rasuvaeff/yii3-outbox-db` creates, so both storages
- * can work on the same rows.
+ * The table has the columns and indexes of the one
+ * `rasuvaeff/yii3-outbox-db` creates, so both storages can work on the same
+ * rows. On MySQL and MariaDB the columns compared with what the application
+ * supplies — `id`, `type`, `aggregate_id` — are `varbinary` here, so that
+ * they are compared byte for byte.
  *
  * @api
  */
