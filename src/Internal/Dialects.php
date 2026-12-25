@@ -10,15 +10,20 @@ namespace Rasuvaeff\OutboxPdo\Internal;
 final readonly class Dialects
 {
     /**
+     * @param mixed $driver a PDO driver name; anything but a supported name is refused
+     *
      * @throws \InvalidArgumentException for a driver the package has no SQL for
      */
-    public static function forDriver(string $driver): Dialect
+    public static function forDriver(mixed $driver): Dialect
     {
         return match ($driver) {
             'sqlite' => new SqliteDialect(),
             'mysql' => new MysqlDialect(),
             'pgsql' => new PgsqlDialect(),
-            default => throw new \InvalidArgumentException(sprintf('Unsupported PDO driver "%s"', $driver)),
+            default => throw new \InvalidArgumentException(sprintf(
+                'Unsupported PDO driver "%s"',
+                \is_string($driver) ? $driver : get_debug_type($driver),
+            )),
         };
     }
 
