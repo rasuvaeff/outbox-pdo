@@ -40,6 +40,13 @@ final class DialectsTest
         Dialects::forDriver('oci');
     }
 
+    public function rejectsWhatIsNotADriverName(): void
+    {
+        Expect::exception(\InvalidArgumentException::class)->withMessage('Unsupported PDO driver "int"');
+
+        Dialects::forDriver(42);
+    }
+
     public function sqliteSpeaksSqlite(): void
     {
         $dialect = new SqliteDialect();

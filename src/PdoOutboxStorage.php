@@ -66,8 +66,11 @@ use Rasuvaeff\OutboxPdo\Internal\TableName;
  */
 final readonly class PdoOutboxStorage implements ManageableStorageInterface
 {
-    private const array COLUMNS = [
-        'id',
+    /**
+     * What {@see self::save()} replaces on a row that already exists: every
+     * column but the id.
+     */
+    private const array REPLACED_COLUMNS = [
         'type',
         'payload',
         'status',
@@ -79,6 +82,8 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
         'claimed_by',
         'claimed_at',
     ];
+
+    private const array COLUMNS = ['id', ...self::REPLACED_COLUMNS];
 
     /**
      * Rows per `INSERT` of {@see self::saveBatch()}: eleven parameters a row,
@@ -166,7 +171,7 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
                 $this->table,
                 $this->columns,
                 $this->placeholders(\count(self::COLUMNS)),
-                $this->dialect->upsertClause(\array_slice(self::COLUMNS, 1)),
+                $this->dialect->upsertClause(self::REPLACED_COLUMNS),
             ),
             $this->toValues($message),
         );
@@ -756,7 +761,10 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      */
     private function run(string $sql, array $parameters): int
     {
-        return max(0, $this->execute($sql, $parameters)->rowCount());
+        $statement = $this->pdo->prepare($sql);
+        $statement->execute($parameters);
+
+        return max(0, $statement->rowCount());
     }
 
     /**
@@ -769,7 +777,7 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
         $rows = [];
 
         /** @var mixed $row */
-        foreach ($this->execute($sql, $parameters)->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+        foreach ($this->fetch($sql, $parameters, \PDO::FETCH_ASSOC) as $row) {
             if (\is_array($row)) {
                 $rows[] = $row;
             }
@@ -788,7 +796,7 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
         $ids = [];
 
         /** @var mixed $id */
-        foreach ($this->execute($sql, $parameters)->fetchAll(\PDO::FETCH_COLUMN) as $id) {
+        foreach ($this->fetch($sql, $parameters, \PDO::FETCH_COLUMN) as $id) {
             if (\is_string($id)) {
                 $ids[] = $id;
             }
@@ -800,14 +808,14 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
     /**
      * @param list<int|string|null> $parameters
      *
-     * @return \PDOStatement<*>
+     * @return array<array-key, mixed>
      */
-    private function execute(string $sql, array $parameters): \PDOStatement
+    private function fetch(string $sql, array $parameters, int $mode): array
     {
         $statement = $this->pdo->prepare($sql);
         $statement->execute($parameters);
 
-        return $statement;
+        return $statement->fetchAll($mode);
     }
 
     /**
