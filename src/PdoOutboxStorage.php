@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\OutboxPdo;
 
-use Psr\Clock\ClockInterface;
+use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\ManageableStorageInterface;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStats;
@@ -97,6 +97,8 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      */
     private const int CLAIM_ROUNDS = 5;
 
+    private const string BATCH_SAVEPOINT = 'outbox_batch';
+
     private RowMapper $mapper;
 
     private Dialect $dialect;
@@ -130,7 +132,6 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
     public function __construct(
         private \PDO $pdo,
         string $table = 'outbox',
-        private ?ClockInterface $clock = null,
         private bool $deletePublished = false,
         private bool $requireTransaction = false,
         bool $skipLocked = false,
@@ -197,9 +198,21 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
             ));
         }
 
+        $ids = [];
+
+        // an id twice in the list: refused before anything is sent, with the
+        // id named — the database would only say that some row collided
+        foreach ($messages as $message) {
+            if (isset($ids[$message->getId()])) {
+                throw new DuplicateMessageException($message->getId());
+            }
+
+            $ids[$message->getId()] = true;
+        }
+
         $row = '(' . $this->placeholders(\count(self::COLUMNS)) . ')';
 
-        $this->atomically(function () use ($messages, $row): void {
+        $this->allOrNothing(function () use ($messages, $row): void {
             foreach (array_chunk($messages, self::BATCH_ROWS) as $chunk) {
                 $values = [];
 
@@ -218,6 +231,96 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
                 );
             }
         });
+    }
+
+    /**
+     * Runs the inserts of a batch so that a collision leaves none of them
+     * behind and reaches the caller as {@see DuplicateMessageException}.
+     *
+     * Outside a transaction that is a transaction of the storage's own. Inside
+     * the caller's it is a savepoint: the rows of the chunks that went in are
+     * taken back, and on PostgreSQL — where a failed statement aborts the
+     * whole transaction — the caller's transaction stays usable.
+     *
+     * @param \Closure(): void $inserts
+     */
+    private function allOrNothing(\Closure $inserts): void
+    {
+        $nested = $this->pdo->inTransaction();
+
+        try {
+            if (!$nested) {
+                $this->atomically($inserts);
+
+                return;
+            }
+
+            $this->pdo->exec('SAVEPOINT ' . self::BATCH_SAVEPOINT);
+
+            try {
+                $inserts();
+            } catch (\Throwable $failure) {
+                $this->pdo->exec('ROLLBACK TO SAVEPOINT ' . self::BATCH_SAVEPOINT);
+                $this->pdo->exec('RELEASE SAVEPOINT ' . self::BATCH_SAVEPOINT);
+
+                throw $failure;
+            }
+
+            $this->pdo->exec('RELEASE SAVEPOINT ' . self::BATCH_SAVEPOINT);
+        } catch (\PDOException $failure) {
+            if ($this->dialect->isDuplicateKey($failure)) {
+                throw new DuplicateMessageException(previous: $failure);
+            }
+
+            throw $failure;
+        }
+    }
+
+    /**
+     * The part of the claim's condition that says a message has waited out
+     * the delay after its last attempt, built from the map of thresholds: the
+     * threshold of the highest key at or below a message's attempt count
+     * applies, the lowest key covers every smaller count, and with an empty
+     * map nothing is held back.
+     *
+     * @param array<int, \DateTimeImmutable> $readyThresholds
+     *
+     * @return array{non-empty-string, list<int|string>} the SQL and its parameters
+     */
+    private function thresholdCondition(array $readyThresholds): array
+    {
+        if ($readyThresholds === []) {
+            return ['1 = 1', []];
+        }
+
+        ksort($readyThresholds);
+        $counts = array_keys($readyThresholds);
+        $last = \count($counts) - 1;
+        $clauses = [];
+        $parameters = [];
+
+        foreach ($counts as $index => $count) {
+            $bounds = [];
+
+            // the first segment has no lower bound, the last no upper one
+            if ($index > 0) {
+                $bounds[] = 'attempts >= ?';
+                $parameters[] = $count;
+            }
+
+            if ($index < $last) {
+                $bounds[] = 'attempts < ?';
+                $parameters[] = $counts[$index + 1];
+            }
+
+            $bounds[] = 'last_attempt_at <= ?';
+            $parameters[] = $this->mapper->formatDateTime($readyThresholds[$count]);
+            $clauses[] = implode(' AND ', $bounds);
+        }
+
+        // AND binds tighter than OR, and the whole is one more operand of the
+        // OR it is put into: no parentheses are needed
+        return [implode(' OR ', $clauses), $parameters];
     }
 
     #[\Override]
@@ -297,7 +400,8 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      */
     #[\Override]
     public function claimReady(
-        \DateTimeImmutable $readyThreshold,
+        \DateTimeImmutable $now,
+        array $readyThresholds,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,
@@ -306,14 +410,17 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
             return [];
         }
 
+        [$waitedLongEnough, $thresholdParameters] = $this->thresholdCondition($readyThresholds);
+
         // `attempts >= ?` is not an optimisation: an exhausted message can
         // only ever be marked Failed, and the caller can only fail what this
         // method returned. Leave it out and nothing terminates it — it stays
         // Pending forever, invisible to an alert watching Failed.
         $select = sprintf(
-            'SELECT id FROM %s WHERE status = ? AND (attempts >= ? OR last_attempt_at IS NULL OR last_attempt_at <= ?)%s'
+            'SELECT id FROM %s WHERE status = ? AND (attempts >= ? OR last_attempt_at IS NULL OR %s)%s'
             . ' ORDER BY priority DESC, created_at ASC LIMIT %d',
             $this->table,
+            $waitedLongEnough,
             $types === [] ? '' : sprintf(' AND type IN (%s)', $this->placeholders(\count($types))),
             $limit,
         );
@@ -328,11 +435,14 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
         $parameters = [
             OutboxStatus::Pending->value,
             $maxAttempts,
-            $this->mapper->formatDateTime($readyThreshold),
+            ...$thresholdParameters,
             ...$types,
         ];
+        // the moment the caller's clock shows, not one read here: the
+        // thresholds and the age of a claim are measured by one clock
+        $claimedAt = $this->mapper->formatDateTime($now);
 
-        $claim = function () use ($select, $parameters): array {
+        $claim = function () use ($select, $parameters, $claimedAt): array {
             // Candidates chosen a moment ago may all have gone to a rival by
             // the time the UPDATE runs. An empty answer would then say "the
             // queue is empty" while it is not, so the choice is made again.
@@ -353,7 +463,7 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
                     [
                         OutboxStatus::Processing->value,
                         $token,
-                        $this->mapper->formatDateTime($this->now()),
+                        $claimedAt,
                         ...$ids,
                         OutboxStatus::Pending->value,
                     ],
@@ -831,11 +941,6 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
         $lastAttemptAt = $message->getLastAttemptAt();
 
         return $lastAttemptAt instanceof \DateTimeImmutable ? $this->mapper->formatDateTime($lastAttemptAt) : null;
-    }
-
-    private function now(): \DateTimeImmutable
-    {
-        return $this->clock?->now() ?? new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
     }
 
     /**

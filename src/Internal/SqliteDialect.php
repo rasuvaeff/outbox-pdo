@@ -9,6 +9,8 @@ namespace Rasuvaeff\OutboxPdo\Internal;
  */
 final readonly class SqliteDialect implements Dialect
 {
+    private const int CONSTRAINT = 19;
+
     #[\Override]
     public function quote(string $identifier): string
     {
@@ -60,6 +62,13 @@ final readonly class SqliteDialect implements Dialect
      * SQLite names the database on the index and the bare table after `ON`:
      * `CREATE INDEX "aux"."idx" ON "t"`.
      */
+    #[\Override]
+    public function isDuplicateKey(\PDOException $failure): bool
+    {
+        // SQLITE_CONSTRAINT covers NOT NULL and CHECK as well; the text tells them apart
+        return ($failure->errorInfo[1] ?? null) === self::CONSTRAINT && str_contains($failure->getMessage(), 'UNIQUE constraint failed');
+    }
+
     #[\Override]
     public function schema(TableName $table): array
     {

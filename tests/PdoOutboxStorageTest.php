@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\OutboxPdo\Tests;
 
+use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\OutboxPdo\Exception\OutboxWriteOutsideTransactionException;
@@ -148,37 +149,114 @@ final class PdoOutboxStorageTest
         Assert::same($storage->stats()->pending, 1001);
     }
 
-    public function aBatchThatFailsHalfwayLeavesNothingBehind(): void
+    /**
+     * A collision in the second INSERT of a batch takes the rows of the first
+     * one back, and reaches the caller as the core's exception, not the
+     * driver's.
+     */
+    public function aBatchThatCollidesHalfwayLeavesNothingBehind(): void
     {
         $pdo = $this->database();
         $storage = new PdoOutboxStorage(pdo: $pdo);
-        $messages = [...$this->messages(600), $this->message('m-00001')];
+        $storage->save($this->message('m-00599'));
+        $thrown = null;
 
         try {
-            $storage->saveBatch($messages);
-            Assert::fail('A duplicate id must be the database\'s error');
-        } catch (\PDOException) {
-            Assert::false($pdo->inTransaction());
+            $storage->saveBatch($this->messages(600));
+        } catch (DuplicateMessageException $e) {
+            $thrown = $e;
         }
 
-        Assert::same($storage->stats()->pending, 0);
+        // the database says that some row collided, not which one
+        Assert::null($thrown?->messageId);
+        Assert::instanceOf($thrown?->getPrevious(), \PDOException::class);
+        Assert::false($pdo->inTransaction());
+        Assert::same($storage->stats()->pending, 1);
     }
 
-    public function aBatchThatFailsInsideTheCallersTransactionLeavesItToTheCaller(): void
+    /**
+     * Inside the caller's transaction the batch is undone through a savepoint:
+     * the rows of its first INSERT are gone, what the caller wrote before
+     * stays, and the transaction can go on.
+     */
+    public function aBatchThatCollidesInsideTheCallersTransactionIsUndoneAlone(): void
     {
         $pdo = $this->database();
         $storage = new PdoOutboxStorage(pdo: $pdo);
 
         $pdo->beginTransaction();
+        $storage->save($this->message('m-00599'));
+        $thrown = null;
 
         try {
-            $storage->saveBatch([$this->message('m-1'), $this->message('m-1')]);
-            Assert::fail('A duplicate id must be the database\'s error');
-        } catch (\PDOException) {
-            Assert::true($pdo->inTransaction());
+            $storage->saveBatch($this->messages(600));
+        } catch (DuplicateMessageException $e) {
+            $thrown = $e;
         }
 
-        $pdo->rollBack();
+        Assert::notNull($thrown);
+        Assert::true($pdo->inTransaction());
+        Assert::same($storage->stats()->pending, 1);
+        $storage->save($this->message('after'));
+        $pdo->commit();
+
+        Assert::same($storage->stats()->pending, 2);
+        Assert::same($this->savepoints($pdo), ['SAVEPOINT outbox_batch', 'ROLLBACK TO SAVEPOINT outbox_batch', 'RELEASE SAVEPOINT outbox_batch']);
+    }
+
+    public function aBatchInsideTheCallersTransactionReleasesItsSavepoint(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+
+        $pdo->beginTransaction();
+        $storage->saveBatch($this->messages(2));
+        $pdo->commit();
+
+        Assert::same($this->savepoints($pdo), ['SAVEPOINT outbox_batch', 'RELEASE SAVEPOINT outbox_batch']);
+        Assert::same($storage->stats()->pending, 2);
+    }
+
+    /**
+     * An id twice in the list never reaches the database: the storage can
+     * name it, and on PostgreSQL the caller's transaction is not aborted.
+     */
+    public function anIdTwiceInTheListIsRefusedBeforeAnythingIsSent(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $pdo->prepared = [];
+        $thrown = null;
+
+        try {
+            $storage->saveBatch([$this->message('m-1'), $this->message('m-2'), $this->message('m-1')]);
+        } catch (DuplicateMessageException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown?->messageId, 'm-1');
+        Assert::same($pdo->prepared, []);
+    }
+
+    /**
+     * Only a collision on the id becomes a DuplicateMessageException: any
+     * other failure of the INSERT is the driver's, unchanged.
+     */
+    public function anotherFailureOfABatchIsNotADuplicate(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $pdo->exec('DROP TABLE outbox');
+        $thrown = null;
+
+        try {
+            $storage->saveBatch($this->messages(2));
+        } catch (\PDOException $e) {
+            $thrown = $e;
+        }
+
+        Assert::notNull($thrown);
+        Assert::false($pdo->inTransaction());
     }
 
     public function aNonPositiveLimitAsksForNothing(): void
@@ -190,15 +268,15 @@ final class PdoOutboxStorageTest
         $storage->save($this->message('m-3')->withStatus(OutboxStatus::Processing));
         $pdo->prepared = [];
 
-        Assert::same($storage->claimReady($this->now(), 3, [], 0), []);
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3, [], 0), []);
         Assert::same($storage->findPending([], 0), []);
         Assert::same($storage->findFailed([], 0), []);
         Assert::same($storage->findStaleClaims($this->now(), 0), []);
         Assert::same($storage->releaseStaleClaims($this->now(), 0), 0);
-        Assert::same($storage->claimReady($this->now(), 3, [], -1), []);
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3, [], -1), []);
         Assert::same($pdo->prepared, []);
 
-        Assert::count($storage->claimReady($this->now(), 3, [], 1), 1);
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3, [], 1), 1);
         Assert::count($storage->findPending([], 1), 0);
         Assert::count($storage->findFailed([], 1), 1);
         Assert::count($storage->findStaleClaims($this->now(), 1), 1);
@@ -217,17 +295,19 @@ final class PdoOutboxStorageTest
         Assert::same($pdo->prepared, []);
     }
 
-    public function withoutAClockTheClaimIsStampedWithTheCurrentUtcTime(): void
+    /**
+     * The storage has no clock: the claim is stamped with the moment the
+     * caller passed, so the thresholds and the age of a claim share a clock.
+     */
+    public function theClaimIsStampedWithTheMomentTheCallerPassed(): void
     {
         $pdo = $this->database();
         $storage = new PdoOutboxStorage(pdo: $pdo);
         $storage->save($this->message('m-1'));
 
-        $before = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
-        $storage->claimReady($this->now(), 3);
-        $claimedAt = new \DateTimeImmutable((string) $pdo->query('SELECT claimed_at FROM outbox')->fetchColumn(), new \DateTimeZone('UTC'));
+        $storage->claimReady(new \DateTimeImmutable('2020-02-03 04:05:06', new \DateTimeZone('UTC')), [], 3);
 
-        Assert::true(abs($claimedAt->getTimestamp() - $before->getTimestamp()) <= 2);
+        Assert::same($pdo->query('SELECT claimed_at FROM outbox')->fetchColumn(), '2020-02-03 04:05:06');
     }
 
     public function aClaimOnSqliteRunsInItsOwnImmediateTransaction(): void
@@ -237,12 +317,12 @@ final class PdoOutboxStorageTest
         $storage->save($this->message('m-1'));
         $pdo->executed = [];
 
-        Assert::count($storage->claimReady($this->now(), 3), 1);
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3), 1);
         Assert::same($pdo->executed, ['BEGIN IMMEDIATE', 'COMMIT']);
         Assert::false($pdo->inTransaction());
 
         // an empty queue ends the transaction as well
-        Assert::same($storage->claimReady($this->now(), 3), []);
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3), []);
         Assert::same($pdo->executed, ['BEGIN IMMEDIATE', 'COMMIT', 'BEGIN IMMEDIATE', 'COMMIT']);
     }
 
@@ -253,7 +333,7 @@ final class PdoOutboxStorageTest
         $storage->save($this->message('m-1'));
 
         $pdo->beginTransaction();
-        Assert::count($storage->claimReady($this->now(), 3), 1);
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3), 1);
         Assert::true($pdo->inTransaction());
         $pdo->rollBack();
 
@@ -273,7 +353,7 @@ final class PdoOutboxStorageTest
         };
 
         try {
-            $storage->claimReady($this->now(), 3);
+            $storage->claimReady($this->now(), [1 => $this->now()], 3);
             Assert::fail('The failure must reach the caller');
         } catch (\RuntimeException $e) {
             Assert::same($e->getMessage(), 'The connection is gone');
@@ -281,7 +361,7 @@ final class PdoOutboxStorageTest
 
         Assert::same($pdo->executed, ['BEGIN IMMEDIATE', 'ROLLBACK']);
         $pdo->before = null;
-        Assert::count($storage->claimReady($this->now(), 3), 1);
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3), 1);
     }
 
     public function aClaimWaitsForAnotherWriterInsteadOfReadingAroundIt(): void
@@ -297,7 +377,7 @@ final class PdoOutboxStorageTest
         $holder->exec('BEGIN IMMEDIATE');
 
         try {
-            $storage->claimReady($this->now(), 3);
+            $storage->claimReady($this->now(), [1 => $this->now()], 3);
             Assert::fail('The claim must wait for the write lock and time out');
         } catch (\PDOException $e) {
             Assert::string($e->getMessage())->contains('locked');
@@ -306,7 +386,7 @@ final class PdoOutboxStorageTest
         }
 
         Assert::false($pdo->inTransaction());
-        Assert::count($storage->claimReady($this->now(), 3), 1);
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3), 1);
         unlink($file);
     }
 
@@ -317,7 +397,7 @@ final class PdoOutboxStorageTest
         $storage->saveBatch($this->messages(10));
         $this->letARivalTakeTheHead($pdo, times: 4);
 
-        $claimed = $storage->claimReady($this->now(), 3, [], 1);
+        $claimed = $storage->claimReady($this->now(), [1 => $this->now()], 3, [], 1);
 
         Assert::same(array_map(static fn(OutboxMessage $message): string => $message->getId(), $claimed), ['m-00004']);
         Assert::count($pdo->preparedWith('SELECT id'), 5);
@@ -331,7 +411,7 @@ final class PdoOutboxStorageTest
         $storage->saveBatch($this->messages(10));
         $this->letARivalTakeTheHead($pdo, times: 5);
 
-        Assert::same($storage->claimReady($this->now(), 3, [], 1), []);
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3, [], 1), []);
         Assert::count($pdo->preparedWith('SELECT id'), 5);
         Assert::same($storage->stats()->pending, 5);
         Assert::false($pdo->inTransaction());
@@ -344,7 +424,7 @@ final class PdoOutboxStorageTest
         $storage->saveBatch($this->messages(10));
         $this->letARivalTakeTheHead($pdo, times: 1);
 
-        $claimed = $storage->claimReady($this->now(), 3, [], 3);
+        $claimed = $storage->claimReady($this->now(), [1 => $this->now()], 3, [], 3);
 
         Assert::same(array_map(static fn(OutboxMessage $message): string => $message->getId(), $claimed), ['m-00001', 'm-00002']);
         Assert::count($pdo->preparedWith('SELECT id'), 1);
@@ -376,7 +456,7 @@ final class PdoOutboxStorageTest
             $inside[] = $pdo->inTransaction();
         };
 
-        Assert::count($storage->claimReady($this->now(), 3, ['order.created'], 5), 1);
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3, ['order.created'], 5), 1);
         Assert::same($inside, [true, true, true]);
         Assert::false($pdo->inTransaction());
         Assert::same($pdo->executed, []);
@@ -397,7 +477,7 @@ final class PdoOutboxStorageTest
             $began ??= [$pdo->executed, $pdo->inTransaction()];
         };
 
-        Assert::same($storage->claimReady($this->now(), 3), []);
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3), []);
         Assert::same($began, [['SET TRANSACTION ISOLATION LEVEL READ COMMITTED'], true]);
         Assert::false($pdo->inTransaction());
         Assert::string($pdo->prepared[0])->contains('FROM `outbox`');
@@ -410,7 +490,7 @@ final class PdoOutboxStorageTest
         $pdo->beginTransaction();
         $pdo->executed = [];
 
-        Assert::same($storage->claimReady($this->now(), 3), []);
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3), []);
         Assert::same($pdo->executed, []);
         Assert::true($pdo->inTransaction());
         $pdo->rollBack();
@@ -428,7 +508,7 @@ final class PdoOutboxStorageTest
             $inside[] = $pdo->inTransaction();
         };
 
-        Assert::count($storage->claimReady($this->now(), 3), 1);
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3), 1);
         Assert::same($inside, [false, false, false]);
         Assert::same($pdo->executed, []);
         Assert::same(
@@ -463,7 +543,7 @@ final class PdoOutboxStorageTest
         $storage = new PdoOutboxStorage(pdo: $this->database());
         $storage->save($this->message('m-1'));
 
-        $token = $storage->claimReady($this->now(), 3)[0]->getClaimToken();
+        $token = $storage->claimReady($this->now(), [1 => $this->now()], 3)[0]->getClaimToken();
 
         Assert::same(preg_match('/^[0-9a-f]{16}\z/', (string) $token), 1);
     }
@@ -562,6 +642,14 @@ final class PdoOutboxStorageTest
             status: OutboxStatus::Pending,
             createdAt: (new \DateTimeImmutable('2026-01-01 00:00:00', new \DateTimeZone('UTC')))->modify(sprintf('+%d seconds', $secondsLater)),
         );
+    }
+
+    /**
+     * @return list<string> the savepoint statements the connection executed
+     */
+    private function savepoints(SpyPdo $pdo): array
+    {
+        return array_values(array_filter($pdo->executed, static fn(string $sql): bool => str_contains($sql, 'SAVEPOINT')));
     }
 
     private function now(): \DateTimeImmutable

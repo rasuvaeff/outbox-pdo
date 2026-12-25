@@ -46,7 +46,7 @@ $pdo = new PDO('pgsql:host=db;dbname=shop', 'shop', $password);
 // один раз: создаёт таблицу и индексы
 OutboxSchema::create($pdo);
 
-$storage = new PdoOutboxStorage(pdo: $pdo, clock: $clock);
+$storage = new PdoOutboxStorage(pdo: $pdo);
 $outbox = new Outbox($storage, $clock);
 
 $pdo->beginTransaction();
@@ -71,7 +71,6 @@ $result = $processor->process();
 |---|---|---|
 | `pdo` | — | соединение приложения; обязателен режим `PDO::ERRMODE_EXCEPTION` (по умолчанию с PHP 8.0) |
 | `table` | `outbox` | имя таблицы, можно `schema.table`; проверяется как идентификатор |
-| `clock` | системные часы UTC | откуда `claimReady()` берёт время для отметки захвата |
 | `deletePublished` | `false` | удалять подтверждённую строку, а не оставлять её как `Published` |
 | `requireTransaction` | `false` | `save()` и `saveBatch()` бросают `OutboxWriteOutsideTransactionException`, если транзакция не открыта |
 | `skipLocked` | `false` | захват через `FOR UPDATE SKIP LOCKED`; на SQLite недоступен |
@@ -124,7 +123,7 @@ ALTER TABLE outbox
 | Вызов | Транзакция |
 |---|---|
 | `save()` | своей нет: одна команда, в транзакции вызывающего, если она открыта |
-| `saveBatch()` | транзакция вызывающего, если она открыта, иначе своя: вставки до 500 строк, которые фиксируются все или ни одна |
+| `saveBatch()` | своя, если транзакция не открыта; внутри транзакции вызывающего — savepoint. В обоих случаях вставки до 500 строк остаются все или ни одна: повторный id откатывает весь батч и оставляет транзакцию вызывающего рабочей, в том числе на PostgreSQL |
 | `claimReady()` на MySQL, MariaDB, PostgreSQL | нет: три команды, кто получит строку, решает условие в `UPDATE` |
 | `claimReady()` с `skipLocked` | транзакция вызывающего, если она открыта, иначе своя (READ COMMITTED на MySQL и MariaDB) |
 | `claimReady()` на SQLite | транзакция вызывающего, если она открыта, иначе своя `BEGIN IMMEDIATE` |
@@ -178,7 +177,8 @@ RoadRunner — не держите хранилище синглтоном: со
 | `InvalidArgumentException` | неверное имя таблицы, неподдерживаемый драйвер, соединение без исключений при ошибках, `skipLocked` на SQLite |
 | `Exception\OutboxWriteOutsideTransactionException` | включён `requireTransaction`, а сообщение записывается без открытой транзакции |
 | `Exception\InvalidOutboxRowException` | строка таблицы не описывает сообщение |
-| `PDOException` | всё, о чём сообщает база, включая повтор id в `saveBatch()` |
+| `Rasuvaeff\Outbox\DuplicateMessageException` | `saveBatch()` встретил id, который уже сохранён или дважды есть в списке; из батча не записано ничего. Id, повторённый в списке, отклоняется до первого запроса и назван в `$messageId`; для уже сохранённого база не сообщает, какая строка столкнулась |
+| `PDOException` | всё остальное, о чём сообщает база |
 
 ## Безопасность
 

@@ -53,7 +53,7 @@ use Rasuvaeff\OutboxPdo\PdoOutboxStorage;
 
 OutboxSchema::create($pdo); // once; or paste OutboxSchema::forDriver('mysql') into a migration
 
-$storage = new PdoOutboxStorage(pdo: $pdo, clock: $clock, requireTransaction: true);
+$storage = new PdoOutboxStorage(pdo: $pdo, requireTransaction: true);
 $outbox = new Outbox($storage, $clock);
 
 $pdo->beginTransaction();
@@ -68,7 +68,7 @@ Worker:
 use Rasuvaeff\Outbox\Processor;
 use Rasuvaeff\Outbox\RetryPolicy;
 
-$worker = new PdoOutboxStorage(pdo: $pdo, clock: $clock, skipLocked: true); // not on SQLite
+$worker = new PdoOutboxStorage(pdo: $pdo, skipLocked: true); // not on SQLite
 (new Processor($worker, $publisher, new RetryPolicy(), $clock))->process();
 ```
 

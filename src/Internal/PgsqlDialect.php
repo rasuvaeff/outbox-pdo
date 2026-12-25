@@ -9,6 +9,8 @@ namespace Rasuvaeff\OutboxPdo\Internal;
  */
 final readonly class PgsqlDialect implements Dialect
 {
+    private const string UNIQUE_VIOLATION = '23505';
+
     #[\Override]
     public function quote(string $identifier): string
     {
@@ -59,6 +61,12 @@ final readonly class PgsqlDialect implements Dialect
      * An index lives in the schema of its table, so its name is never
      * qualified.
      */
+    #[\Override]
+    public function isDuplicateKey(\PDOException $failure): bool
+    {
+        return ($failure->errorInfo[0] ?? null) === self::UNIQUE_VIOLATION;
+    }
+
     #[\Override]
     public function schema(TableName $table): array
     {
