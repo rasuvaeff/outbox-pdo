@@ -16,6 +16,7 @@ composer require rasuvaeff/outbox-pdo
 - Pass the SAME `PDO` connection the application writes business rows
   through, and call `Outbox::record()` inside its transaction. A second
   connection breaks the outbox guarantee.
+- Inside a framework pass the PDO object of the connection the application writes through (`Connection::getNativeConnection()` in Doctrine DBAL, `DB::connection()->getPdo()` in Laravel). The storage keeps that object; a framework replaces it on reconnect, so in a long-lived process build the storage per job/request (`scoped()` in Laravel), not as a singleton.
 - The connection must use `PDO::ERRMODE_EXCEPTION`; the constructor throws
   `InvalidArgumentException` otherwise.
 - The storage never commits or rolls back a transaction it did not open and

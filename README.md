@@ -139,6 +139,20 @@ Run a worker outside any transaction. Inside one, the rows it claimed stay
 invisible to the operator until the commit, and on MariaDB a claim under the
 default REPEATABLE READ can fail with error 1020.
 
+### The PDO object inside a framework
+
+Give the storage the `\PDO` object of the connection your code writes
+through: `$connection->getNativeConnection()` in Doctrine DBAL,
+`DB::connection()->getPdo()` in Laravel. A message recorded through another connection commits on its own, outside the business transaction — and nothing fails.
+
+The storage keeps the object it was constructed with, and a framework replaces
+that object when it reconnects — Laravel after a lost connection, Doctrine DBAL
+after `close()`. A storage built before the reconnect then holds a connection
+the framework no longer uses. In a short request this does not come up. In a
+long-lived process — a queue worker, Octane, RoadRunner — do not keep the
+storage as a singleton: build it per job or per request (`scoped()` in
+Laravel's container), from the PDO object the connection holds at that moment.
+
 ### Concurrency
 
 Two workers never receive the same message: the `UPDATE` that claims carries
