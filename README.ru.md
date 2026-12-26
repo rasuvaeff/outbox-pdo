@@ -19,7 +19,7 @@
 
 - PHP 8.3+
 - `ext-pdo` и драйвер вашей базы: `pdo_sqlite`, `pdo_mysql` или `pdo_pgsql`
-- `rasuvaeff/outbox` ^0.1
+- `rasuvaeff/outbox` ^1.0
 - SQLite 3.24+, MySQL 8.0+, MariaDB 10.6+ или PostgreSQL 9.5+
 
 ## Установка
