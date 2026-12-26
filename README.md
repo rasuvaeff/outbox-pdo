@@ -19,7 +19,7 @@ database abstraction layer and no framework.
 
 - PHP 8.3+
 - `ext-pdo` and the driver of your database: `pdo_sqlite`, `pdo_mysql` or `pdo_pgsql`
-- `rasuvaeff/outbox` ^0.1
+- `rasuvaeff/outbox` ^1.0
 - SQLite 3.24+, MySQL 8.0+, MariaDB 10.6+ or PostgreSQL 9.5+
 
 ## Installation
