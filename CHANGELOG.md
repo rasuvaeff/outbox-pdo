@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Tests:** a deterministic simulation of two workers on one SQLite table: one-shot storage and publisher faults, a claim that expires during a delivery, a message erased during a delivery.
+
 ## 0.2.0 — 2026-12-25
 
 - **Breaking: needs `rasuvaeff/outbox` ^1.0.** `claimReady()` takes the moment of the call and a map of thresholds per attempt count, and builds its readiness condition from the map.
