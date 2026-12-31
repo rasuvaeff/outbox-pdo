@@ -157,24 +157,50 @@ Laravel's container), from the PDO object the connection holds at that moment.
 Two workers never receive the same message: the `UPDATE` that claims carries
 `status = 'pending'`, so a row goes to whoever updates it first. When a rival
 takes every candidate a claim has just selected, the selection is repeated,
-up to five times; an empty answer means nothing was ready.
+up to 100 times; an empty answer means nothing was ready. Inside your own
+transaction it is repeated up to five times, because under REPEATABLE READ the
+transaction keeps seeing the same rows: there an empty answer may also mean
+that rivals were faster.
 
 `skipLocked: true` additionally stops workers from choosing the same
-candidates at all, which matters with many workers and small batches.
+candidates at all, which matters with many workers and small batches. MySQL and
+MariaDB may lock every matching row to sort them, not only the ones they
+return. A claim that finds everything locked therefore looks again without the
+lock and waits for the other worker. Inside your own transaction it does not
+look again and may answer with an empty list.
 
 SQLite has one write lock for the whole database. Give the connection a busy
 timeout (`PDO::ATTR_TIMEOUT`) so a writer waits for another one instead of
 failing at once.
 
+**A message that kills its worker.** `releaseStaleClaims()` spends no attempt,
+so the retry policy does not stop a message that brings its worker down every
+time, by memory for example. It comes back for ever, together with the messages
+claimed in the same batch. Its id keeps turning up in `findStaleClaims()`. Fail
+it by hand, then release the rest:
+
+```php
+$message = $storage->getById($id);
+
+if ($message !== null) {
+    $storage->markFailed($message);
+}
+
+$storage->releaseStaleClaims($threshold);
+```
+
+A smaller batch holds up fewer neighbours; with a batch of one only the message
+itself is left stale, which is how to find it.
+
 ### Errors
 
 | Exception | When |
 |---|---|
-| `InvalidArgumentException` | invalid table name, unsupported driver, a connection that does not throw on errors, `skipLocked` on SQLite |
+| `InvalidArgumentException` | invalid table name, unsupported driver, a connection that does not throw on errors, `skipLocked` on SQLite, a value with a NUL byte on PostgreSQL |
 | `Exception\OutboxWriteOutsideTransactionException` | `requireTransaction` is on and a message is recorded with no transaction open |
 | `Exception\InvalidOutboxRowException` | a row of the table does not describe a message |
 | `Rasuvaeff\Outbox\DuplicateMessageException` | `saveBatch()` met an id that is already stored, or twice in the list; nothing of the batch is recorded. An id repeated in the list is refused before any statement and named in `$messageId`; for a stored one the database does not say which row collided |
-| `PDOException` | everything else the database reports |
+| `PDOException` | everything else the database reports, and a statement the driver refused without an error |
 
 ## Security
 
@@ -188,7 +214,10 @@ failing at once.
 - Ids, types and aggregate ids are compared byte for byte on every supported
   database created with `OutboxSchema`.
 - Payloads are stored as given. Encrypt or redact sensitive data before
-  `record()`.
+  `record()`. PostgreSQL has no NUL byte in a text value and would cut the
+  value there, so such a payload, id or type is refused. Encode binary data,
+  `serialize()` of an object with private properties included, with
+  `base64_encode()`.
 
 ## Examples
 

@@ -95,7 +95,10 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      * How many times {@see self::claimReady()} chooses candidates before it
      * gives up on a queue where rivals take every one of them first.
      */
-    private const int CLAIM_ROUNDS = 5;
+    private const int CLAIM_ROUNDS = 100;
+
+    /** The same inside the caller's transaction, where the snapshot may stand still. */
+    private const int CLAIM_ROUNDS_IN_A_TRANSACTION = 5;
 
     private const string BATCH_SAVEPOINT = 'outbox_batch';
 
@@ -247,6 +250,7 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
     private function allOrNothing(\Closure $inserts): void
     {
         $nested = $this->pdo->inTransaction();
+        $undone = true;
 
         try {
             if (!$nested) {
@@ -260,15 +264,21 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
             try {
                 $inserts();
             } catch (\Throwable $failure) {
-                $this->pdo->exec('ROLLBACK TO SAVEPOINT ' . self::BATCH_SAVEPOINT);
-                $this->pdo->exec('RELEASE SAVEPOINT ' . self::BATCH_SAVEPOINT);
+                try {
+                    $this->pdo->exec('ROLLBACK TO SAVEPOINT ' . self::BATCH_SAVEPOINT);
+                    $this->pdo->exec('RELEASE SAVEPOINT ' . self::BATCH_SAVEPOINT);
+                } catch (\PDOException) {
+                    // a deadlock on MySQL ends the whole transaction, the
+                    // savepoint with it; the caller has to see the deadlock
+                    $undone = false;
+                }
 
                 throw $failure;
             }
 
             $this->pdo->exec('RELEASE SAVEPOINT ' . self::BATCH_SAVEPOINT);
         } catch (\PDOException $failure) {
-            if ($this->dialect->isDuplicateKey($failure)) {
+            if ($undone && $this->dialect->isDuplicateKey($failure)) {
                 throw new DuplicateMessageException(previous: $failure);
             }
 
@@ -394,9 +404,10 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      * Selects the candidate ids, updates them under a `status = 'pending'`
      * guard with a fresh token, and reads back what the token now marks. The
      * `UPDATE` decides who got a row, so two workers never share one. When a
-     * rival took every candidate, the selection is repeated, up to five times:
-     * an empty answer means the queue had nothing ready, not that the race
-     * was lost.
+     * rival took every candidate, the selection is repeated, up to 100 times:
+     * an empty answer means the queue had nothing ready, not that the race was
+     * lost. Inside the caller's transaction it is repeated up to five times,
+     * and there an empty answer may mean either.
      */
     #[\Override]
     public function claimReady(
@@ -428,8 +439,10 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
         // Rows another worker holds locked are skipped rather than waited
         // for; the `status = 'pending'` guard on the UPDATE below still
         // decides, so the token scheme is unchanged.
+        $locking = $select;
+
         if ($this->lockClause !== null) {
-            $select .= ' ' . $this->lockClause;
+            $locking .= ' ' . $this->lockClause;
         }
 
         $parameters = [
@@ -442,12 +455,26 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
         // thresholds and the age of a claim are measured by one clock
         $claimedAt = $this->mapper->formatDateTime($now);
 
-        $claim = function () use ($select, $parameters, $claimedAt): array {
+        $alone = !$this->pdo->inTransaction();
+
+        $claim = function () use ($select, $locking, $parameters, $claimedAt, $alone): array {
             // Candidates chosen a moment ago may all have gone to a rival by
             // the time the UPDATE runs. An empty answer would then say "the
             // queue is empty" while it is not, so the choice is made again.
-            for ($round = 0; $round < self::CLAIM_ROUNDS; ++$round) {
-                $ids = $this->ids($select, $parameters);
+            // Inside the caller's transaction the snapshot may never change,
+            // and repeating is pointless after a few rounds.
+            $rounds = $alone ? self::CLAIM_ROUNDS : self::CLAIM_ROUNDS_IN_A_TRANSACTION;
+
+            for ($round = 0; $round < $rounds; ++$round) {
+                $ids = $this->ids($locking, $parameters);
+
+                // Nothing unlocked is not nothing ready: to sort, MySQL and
+                // MariaDB may lock every row that matches, not only the LIMIT.
+                // The UPDATE then waits for that worker. Not inside the
+                // caller's transaction: its snapshot would be too old for it.
+                if ($ids === [] && $alone && $locking !== $select) {
+                    $ids = $this->ids($select, $parameters);
+                }
 
                 if ($ids === []) {
                     return [];
@@ -662,9 +689,12 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      * Puts stale claims back to `Pending` so the next claim picks them up, and
      * returns how many rows were released.
      *
-     * Attempts are left untouched: the message was never actually attempted by
-     * the worker that died, and {@see \Rasuvaeff\Outbox\RetryPolicy} still
-     * caps how many times it can come back.
+     * Attempts are left untouched: the row does not say whether the worker
+     * died before, during or after the delivery. So
+     * {@see \Rasuvaeff\Outbox\RetryPolicy} does not cap these returns: a
+     * message that kills its worker every time comes back for ever, and holds
+     * up the messages claimed with it. Fail it by hand with
+     * {@see self::markFailed()}.
      *
      * Run it from a cron or a supervisor hook with a threshold comfortably
      * longer than the slowest batch — releasing a claim a live worker still
@@ -843,23 +873,61 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
 
         try {
             $result = $steps();
-        } catch (\Throwable $e) {
+
             if ($begin === null) {
-                $this->pdo->rollBack();
+                $this->pdo->commit();
             } else {
-                $this->pdo->exec('ROLLBACK');
+                $this->pdo->exec('COMMIT');
+            }
+        } catch (\Throwable $e) {
+            // a refused COMMIT leaves the transaction open on SQLite: every
+            // later write would join it and be lost with the connection
+            try {
+                if ($begin === null) {
+                    $this->pdo->rollBack();
+                } else {
+                    $this->pdo->exec('ROLLBACK');
+                }
+            } catch (\PDOException) {
+                // the database has already ended the transaction itself; what
+                // the caller has to see is why
             }
 
             throw $e;
         }
 
-        if ($begin === null) {
-            $this->pdo->commit();
-        } else {
-            $this->pdo->exec('COMMIT');
+        return $result;
+    }
+
+    /**
+     * Prepares and executes a statement, and lets nothing pass that the
+     * database would write differently or not at all.
+     *
+     * @param list<int|string|null> $parameters
+     *
+     * @throws \InvalidArgumentException when a value has a NUL byte and the database cannot hold it
+     *
+     * @return \PDOStatement<mixed>
+     */
+    private function execute(string $sql, array $parameters): \PDOStatement
+    {
+        if (!$this->dialect->holdsNul()) {
+            foreach ($parameters as $parameter) {
+                if (\is_string($parameter) && str_contains($parameter, "\0")) {
+                    throw new \InvalidArgumentException('PostgreSQL cannot hold a NUL byte in a text value');
+                }
+            }
         }
 
-        return $result;
+        $statement = $this->pdo->prepare($sql);
+
+        // with emulated prepares pdo_pgsql answers a string that is not valid
+        // UTF-8 with false, and throws nothing under ERRMODE_EXCEPTION either
+        if (!$statement->execute($parameters)) {
+            throw new \PDOException('The driver did not execute the statement');
+        }
+
+        return $statement;
     }
 
     /**
@@ -871,8 +939,7 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      */
     private function run(string $sql, array $parameters): int
     {
-        $statement = $this->pdo->prepare($sql);
-        $statement->execute($parameters);
+        $statement = $this->execute($sql, $parameters);
 
         return max(0, $statement->rowCount());
     }
@@ -922,8 +989,7 @@ final readonly class PdoOutboxStorage implements ManageableStorageInterface
      */
     private function fetch(string $sql, array $parameters, int $mode): array
     {
-        $statement = $this->pdo->prepare($sql);
-        $statement->execute($parameters);
+        $statement = $this->execute($sql, $parameters);
 
         return $statement->fetchAll($mode);
     }

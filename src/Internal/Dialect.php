@@ -50,6 +50,13 @@ interface Dialect
     public function isDuplicateKey(\PDOException $failure): bool;
 
     /**
+     * Whether a text value keeps a NUL byte. libpq takes a parameter as a
+     * C string, so PostgreSQL would store what comes before the byte and
+     * report success.
+     */
+    public function holdsNul(): bool;
+
+    /**
      * @return non-empty-list<non-empty-string> the statements that create the table and its indexes
      */
     public function schema(TableName $table): array;

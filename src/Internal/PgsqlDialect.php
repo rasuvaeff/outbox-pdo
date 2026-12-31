@@ -52,6 +52,12 @@ final readonly class PgsqlDialect implements Dialect
     }
 
     #[\Override]
+    public function holdsNul(): bool
+    {
+        return false;
+    }
+
+    #[\Override]
     public function writeLockBegin(): ?string
     {
         return null;

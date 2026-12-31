@@ -104,7 +104,22 @@ make release-check
   suite in `php:8.3-cli` after touching `atomically()`.
 - **The claim repeats its selection** (`CLAIM_ROUNDS`) when a rival took every
   candidate. An empty answer must mean "nothing is ready": a worker that
-  loops until empty would otherwise stop on a non-empty queue.
+  loops until empty would otherwise stop on a non-empty queue. Five rounds were
+  not enough for eight workers. Inside the caller's transaction the limit stays
+  at five (`CLAIM_ROUNDS_IN_A_TRANSACTION`): under REPEATABLE READ the snapshot
+  never changes, so do not make the loop endless.
+- **An empty `SKIP LOCKED` selection is repeated without the lock**, only in the
+  storage's own transaction. MySQL and MariaDB may lock every matching row for
+  the sort. In the caller's transaction a plain read is a snapshot, and the
+  `UPDATE` after it can fail with error 1020 on MariaDB.
+- **Every statement goes through `execute()`.** It throws when the driver
+  answers `false` (pdo_pgsql with emulated prepares does so without an error)
+  and refuses a NUL byte where the database would cut the value
+  (`Dialect::holdsNul()`).
+- **Cleanup never replaces the failure.** `COMMIT` is inside the `try`: SQLite
+  leaves the transaction open when it refuses one. Errors of `ROLLBACK` and of
+  the savepoint are dropped, and `DuplicateMessageException` is thrown only when
+  the batch was really undone.
 - **`claimReady()` must keep taking exhausted messages.** The
   `attempts >= ?` disjunct is not an optimisation: a message out of attempts
   can only be marked `Failed`, and `Processor` can only fail what the claim

@@ -10,6 +10,7 @@ use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\OutboxPdo\Exception\OutboxWriteOutsideTransactionException;
 use Rasuvaeff\OutboxPdo\OutboxSchema;
 use Rasuvaeff\OutboxPdo\PdoOutboxStorage;
+use Rasuvaeff\OutboxPdo\Tests\Support\SilentStatement;
 use Rasuvaeff\OutboxPdo\Tests\Support\SpyPdo;
 use Testo\Assert;
 use Testo\Codecov\Covers;
@@ -404,17 +405,215 @@ final class PdoOutboxStorageTest
         Assert::false($pdo->inTransaction());
     }
 
-    public function aClaimGivesUpAfterFiveLostRounds(): void
+    public function aClaimOutlastsManyRivalsButNotForEver(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $storage->saveBatch($this->messages(300));
+        $this->letARivalTakeTheHead($pdo, times: 99);
+
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3, [], 1), 1);
+
+        $this->letARivalTakeTheHead($pdo, times: 200);
+        $pdo->prepared = [];
+
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3, [], 1), []);
+        Assert::count($pdo->preparedWith('SELECT id'), 100);
+        Assert::false($pdo->inTransaction());
+    }
+
+    /**
+     * Under REPEATABLE READ the snapshot of the caller's transaction shows the
+     * same rows in every round.
+     */
+    public function insideTheCallersTransactionAClaimGivesUpAfterFiveLostRounds(): void
     {
         $pdo = $this->database();
         $storage = new PdoOutboxStorage(pdo: $pdo);
         $storage->saveBatch($this->messages(10));
         $this->letARivalTakeTheHead($pdo, times: 5);
+        $pdo->beginTransaction();
 
         Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3, [], 1), []);
         Assert::count($pdo->preparedWith('SELECT id'), 5);
         Assert::same($storage->stats()->pending, 5);
+        $pdo->rollBack();
+    }
+
+    /**
+     * MySQL and MariaDB may lock more rows than the LIMIT to sort them, so a
+     * rival can hold every ready row while most of them stay free.
+     */
+    public function aSkipLockedClaimThatSkippedEverythingLooksAgainWithoutTheLock(): void
+    {
+        $pdo = $this->database('mysql');
+        $storage = new PdoOutboxStorage(pdo: $pdo, skipLocked: true);
+        $storage->saveBatch([$this->message('m-1')]);
+        $pdo->prepared = [];
+        $pdo->skipsEverything = true;
+
+        Assert::count($storage->claimReady($this->now(), [1 => $this->now()], 3), 1);
+        Assert::count($pdo->preparedWith('SELECT id'), 2);
+        Assert::string($pdo->prepared[0])->contains('SKIP LOCKED');
+        Assert::string($pdo->prepared[1])->notContains('SKIP LOCKED');
+    }
+
+    public function insideTheCallersTransactionASkipLockedClaimAsksOnce(): void
+    {
+        $pdo = $this->database('mysql');
+        $storage = new PdoOutboxStorage(pdo: $pdo, skipLocked: true);
+        $storage->saveBatch([$this->message('m-1')]);
+        $pdo->prepared = [];
+        $pdo->skipsEverything = true;
+        $pdo->beginTransaction();
+
+        Assert::same($storage->claimReady($this->now(), [1 => $this->now()], 3), []);
+        Assert::count($pdo->preparedWith('SELECT id'), 1);
+        $pdo->rollBack();
+    }
+
+    /**
+     * SQLite refuses a COMMIT while another connection reads and leaves the
+     * transaction open. Everything the process wrote afterwards was lost.
+     */
+    public function aRefusedCommitLeavesNoTransactionOpen(): void
+    {
+        $file = sys_get_temp_dir() . '/outbox-pdo-commit-' . getmypid() . '.sqlite';
+        @unlink($file);
+        $pdo = new \PDO('sqlite:' . $file, null, null, [\PDO::ATTR_TIMEOUT => 0]);
+        OutboxSchema::create($pdo);
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $storage->save($this->message('m-1'));
+        $reader = new \PDO('sqlite:' . $file);
+        $open = $reader->query('SELECT id FROM outbox');
+        $open->fetch();
+
+        foreach ([
+            static fn(): array => $storage->claimReady(new \DateTimeImmutable('2026-01-02'), [], 3),
+            fn(): mixed => $storage->saveBatch([$this->message('b-1'), $this->message('b-2')]),
+        ] as $write) {
+            try {
+                $write();
+                Assert::fail('The commit must be refused');
+            } catch (\PDOException $e) {
+                Assert::string($e->getMessage())->contains('locked');
+            }
+        }
+
+        $open->closeCursor();
+        $storage->save($this->message('m-2'));
+        $storage->saveBatch([$this->message('b-1'), $this->message('b-2')]);
+
+        Assert::same((int) $reader->query('SELECT COUNT(*) FROM outbox')->fetchColumn(), 4);
+        unlink($file);
+    }
+
+    public function aFailedRollbackDoesNotReplaceTheFailure(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $storage->save($this->message('m-1'));
+        $pdo->before = static function (): void {
+            throw new \PDOException('database or disk is full');
+        };
+        $pdo->beforeExec = static function (string $sql): void {
+            if ($sql === 'ROLLBACK') {
+                throw new \PDOException('cannot rollback - no transaction is active');
+            }
+        };
+
+        Expect::exception(\PDOException::class)->withMessage('database or disk is full');
+
+        $storage->claimReady($this->now(), [], 3);
+    }
+
+    /**
+     * A deadlock on MySQL ends the transaction and the savepoint with it. A
+     * retry looks at the code of the deadlock, not of the lost savepoint.
+     */
+    public function aLostSavepointDoesNotReplaceTheFailure(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $pdo->before = static function (): void {
+            throw new \PDOException('Deadlock found when trying to get lock');
+        };
+        $pdo->beforeExec = $this->withoutASavepoint();
+        $pdo->beginTransaction();
+
+        Expect::exception(\PDOException::class)->withMessage('Deadlock found when trying to get lock');
+
+        $storage->saveBatch($this->messages(2));
+    }
+
+    /**
+     * DuplicateMessageException promises that nothing of the batch is left.
+     */
+    public function aCollisionThatCouldNotBeUndoneIsNotReportedAsADuplicate(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $storage->save($this->message('m-00001'));
+        $pdo->beforeExec = $this->withoutASavepoint();
+        $pdo->beginTransaction();
+
+        try {
+            $storage->saveBatch($this->messages(2));
+            Assert::fail('The collision must be reported');
+        } catch (\PDOException $e) {
+            Assert::string($e->getMessage())->contains('UNIQUE constraint failed');
+        }
+    }
+
+    public function postgresqlRefusesANulByteInEveryValue(): void
+    {
+        $pdo = $this->database('pgsql');
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $storage->save($this->message('m-1'));
+        $calls = [
+            fn(): mixed => $storage->save($this->message("m\0-2")),
+            fn(): mixed => $storage->saveBatch([$this->message('m-3'), $this->message("m\0-4")]),
+            static fn(): mixed => $storage->getById("m-1\0"),
+            static fn(): mixed => $storage->deleteByAggregate(["user\0:1"]),
+        ];
+
+        foreach ($calls as $call) {
+            try {
+                $call();
+                Assert::fail('The value would be cut at the NUL byte');
+            } catch (\InvalidArgumentException $e) {
+                Assert::same($e->getMessage(), 'PostgreSQL cannot hold a NUL byte in a text value');
+            }
+        }
+
+        Assert::same($storage->stats()->pending, 1);
         Assert::false($pdo->inTransaction());
+    }
+
+    public function otherDatabasesKeepANulByte(): void
+    {
+        foreach (['sqlite', 'mysql'] as $driver) {
+            $storage = new PdoOutboxStorage(pdo: $this->database($driver));
+            $storage->saveBatch([$this->message("m\0-1")]);
+
+            Assert::same($storage->getById("m\0-1")?->getId(), "m\0-1");
+        }
+    }
+
+    public function aStatementTheDriverSilentlyRefusedIsAnError(): void
+    {
+        $pdo = $this->database();
+        $storage = new PdoOutboxStorage(pdo: $pdo);
+        $pdo->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [SilentStatement::class]);
+
+        foreach ([fn(): mixed => $storage->save($this->message('m-1')), static fn(): mixed => $storage->getById('m-1')] as $call) {
+            try {
+                $call();
+                Assert::fail('Nothing was executed');
+            } catch (\PDOException $e) {
+                Assert::same($e->getMessage(), 'The driver did not execute the statement');
+            }
+        }
     }
 
     public function aClaimKeepsWhatItWonWhenARivalTookOnlyAPart(): void
@@ -642,6 +841,18 @@ final class PdoOutboxStorageTest
             status: OutboxStatus::Pending,
             createdAt: (new \DateTimeImmutable('2026-01-01 00:00:00', new \DateTimeZone('UTC')))->modify(sprintf('+%d seconds', $secondsLater)),
         );
+    }
+
+    /**
+     * @return \Closure(string): void
+     */
+    private function withoutASavepoint(): \Closure
+    {
+        return static function (string $sql): void {
+            if (str_starts_with($sql, 'ROLLBACK TO')) {
+                throw new \PDOException('SAVEPOINT outbox_batch does not exist');
+            }
+        };
     }
 
     /**
