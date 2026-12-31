@@ -85,13 +85,16 @@ $result = (new Processor($storage, $publisher, new RetryPolicy(), $clock))->proc
 - `claimReady()`: no transaction on MySQL/MariaDB/PostgreSQL (guarded
   `UPDATE` decides); its own transaction with `skipLocked` (READ COMMITTED on
   MySQL/MariaDB) and on SQLite (`BEGIN IMMEDIATE`); always inside the caller's
-  when one is open. Repeats the candidate selection up to five times when a
-  rival took every candidate.
+  when one is open. Repeats the candidate selection when a rival took every
+  candidate: up to 100 times, inside the caller's transaction up to five.
+- `releaseStaleClaims()` spends no attempt: a message that kills its worker comes
+  back for ever. Take it out with `markFailed($storage->getById($id))`.
 
 ## Exceptions
 
 - `InvalidArgumentException`: invalid table name, unsupported driver, wrong
-  error mode, `skipLocked` on SQLite.
+  error mode, `skipLocked` on SQLite, a value with a NUL byte on PostgreSQL
+  (it would be cut there; base64 binary payloads).
 - `Rasuvaeff\OutboxPdo\Exception\OutboxWriteOutsideTransactionException`
   (`LogicException`).
 - `Rasuvaeff\OutboxPdo\Exception\InvalidOutboxRowException`

@@ -23,6 +23,12 @@ final class SpyPdo extends \PDO
     /** @var list<string> */
     public array $executed = [];
 
+    /** Whether a SELECT with the locking clause finds every row locked by a rival. */
+    public bool $skipsEverything = false;
+
+    /** @var ?\Closure(string): void acts before a statement sent with exec() */
+    public ?\Closure $beforeExec = null;
+
     public function __construct(
         private readonly string $driver = 'sqlite',
     ) {
@@ -40,6 +46,10 @@ final class SpyPdo extends \PDO
     {
         $this->executed[] = $statement;
 
+        if ($this->beforeExec instanceof \Closure) {
+            ($this->beforeExec)($statement);
+        }
+
         return str_starts_with($statement, 'SET TRANSACTION') ? 0 : parent::exec($statement);
     }
 
@@ -52,7 +62,9 @@ final class SpyPdo extends \PDO
             ($this->before)($query, $this);
         }
 
-        return parent::prepare(str_replace(' FOR UPDATE SKIP LOCKED', '', $query), $options);
+        $found = $this->skipsEverything ? ' OFFSET 1000000' : '';
+
+        return parent::prepare(str_replace(' FOR UPDATE SKIP LOCKED', $found, $query), $options);
     }
 
     /**

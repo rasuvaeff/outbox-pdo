@@ -269,6 +269,25 @@ final class DatabaseIntegrationTest
         }
     }
 
+    /**
+     * PostgreSQL alone cuts a text at the NUL byte, so there it is refused.
+     */
+    public function aPayloadWithANulByteIsKeptOrRefusedButNeverCut(): void
+    {
+        $storage = new PdoOutboxStorage(pdo: TestDatabase::fresh());
+        $payload = "a\0b";
+        $message = OutboxMessage::create('order.created', $payload, null, $this->now(), 'm-1');
+
+        try {
+            $storage->save($message);
+            Assert::same($storage->getById('m-1')?->getPayload(), $payload);
+            Assert::notSame(TestDatabase::name(), 'pgsql');
+        } catch (\InvalidArgumentException) {
+            Assert::same(TestDatabase::name(), 'pgsql');
+            Assert::null($storage->getById('m-1'));
+        }
+    }
+
     private function message(string $id): OutboxMessage
     {
         return new OutboxMessage(

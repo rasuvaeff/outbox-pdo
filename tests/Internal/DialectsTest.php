@@ -97,6 +97,7 @@ final class DialectsTest
         Assert::null($dialect->skipLockedClause());
         Assert::null($dialect->skipLockedIsolation());
         Assert::same($dialect->writeLockBegin(), 'BEGIN IMMEDIATE');
+        Assert::true($dialect->holdsNul());
     }
 
     public function mysqlSpeaksMysql(): void
@@ -113,6 +114,7 @@ final class DialectsTest
         Assert::same($dialect->skipLockedClause(), 'FOR UPDATE SKIP LOCKED');
         Assert::same($dialect->skipLockedIsolation(), 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
         Assert::null($dialect->writeLockBegin());
+        Assert::true($dialect->holdsNul());
     }
 
     public function pgsqlSpeaksPostgresql(): void
@@ -129,6 +131,7 @@ final class DialectsTest
         Assert::same($dialect->skipLockedClause(), 'FOR UPDATE SKIP LOCKED');
         Assert::null($dialect->skipLockedIsolation());
         Assert::null($dialect->writeLockBegin());
+        Assert::false($dialect->holdsNul());
     }
 
     public function sqliteSchemaNamesTheDatabaseOnTheIndex(): void

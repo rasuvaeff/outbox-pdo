@@ -60,6 +60,12 @@ final readonly class MysqlDialect implements Dialect
     }
 
     #[\Override]
+    public function holdsNul(): bool
+    {
+        return true;
+    }
+
+    #[\Override]
     public function writeLockBegin(): ?string
     {
         return null;
